@@ -8,9 +8,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory1, IDXGIOutput1,
     DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, DXGI_OUTPUT_DESC,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 
 /// Shared GPU context bound strictly to the adapter driving the primary active desktop output.
 /// Sharing this single device between DXGI Desktop Duplication and DirectComposition guarantees
@@ -130,6 +131,18 @@ impl GpuContext {
                 dxgi_device,
                 monitor,
             })
+        }
+    }
+
+    /// Release cached DXGI/driver staging memory and trim process working set when idle.
+    pub fn trim_memory(&self) {
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+            if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }
 }

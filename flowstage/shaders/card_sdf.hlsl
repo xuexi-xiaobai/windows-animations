@@ -132,22 +132,27 @@ float4 PSCard(VSOut i) : SV_Target {
     float dpi = (dpi_scale > 0.25) ? dpi_scale : 1.0;
     float px_scale = sc * dpi;
 
-    // Calibrated Windows 11 DWM ThemeShadow (active desktop: y=12dp, sigma=17dp, inset=3dp;
-    // ambient: y=2dp, sigma=5dp), smoothly scaling with live window size (sc) & elevation (elev).
-    float key_y = (12.0 + elev * 2.0) * px_scale;
-    float key_sigma = (17.0 + elev * 3.0) * px_scale;
-    float key_inset = 3.0 * px_scale;
-    float2 key_half = max(half_size - key_inset, float2(1.0, 1.0));
-    float key_r = max(r - key_inset * 0.5, 0.0);
-    float d_key = sdRoundedBox(p - float2(0.0, key_y), key_half, key_r);
-    float key_a = gaussianCdfCompl(d_key, key_sigma);
+    float shadow_alpha = 0.0;
+    float key_y = 0.0;
+    float d_key = 0.0;
+    if (shadow_strength > 0.001) {
+        // Calibrated Windows 11 DWM ThemeShadow (active desktop: y=12dp, sigma=17dp, inset=3dp;
+        // ambient: y=2dp, sigma=5dp), smoothly scaling with live window size (sc) & elevation (elev).
+        key_y = (12.0 + elev * 2.0) * px_scale;
+        float key_sigma = (17.0 + elev * 3.0) * px_scale;
+        float key_inset = 3.0 * px_scale;
+        float2 key_half = max(half_size - key_inset, float2(1.0, 1.0));
+        float key_r = max(r - key_inset * 0.5, 0.0);
+        d_key = sdRoundedBox(p - float2(0.0, key_y), key_half, key_r);
+        float key_a = gaussianCdfCompl(d_key, key_sigma);
 
-    float amb_y = 2.0 * px_scale;
-    float amb_sigma = (5.0 + elev * 1.0) * px_scale;
-    float d_amb = sdRoundedBox(p - float2(0.0, amb_y), half_size, r);
-    float amb_a = gaussianCdfCompl(d_amb, amb_sigma);
+        float amb_y = 2.0 * px_scale;
+        float amb_sigma = (5.0 + elev * 1.0) * px_scale;
+        float d_amb = sdRoundedBox(p - float2(0.0, amb_y), half_size, r);
+        float amb_a = gaussianCdfCompl(d_amb, amb_sigma);
 
-    float shadow_alpha = saturate(shadow_strength) * (0.28 * key_a + 0.14 * amb_a);
+        shadow_alpha = saturate(shadow_strength) * (0.28 * key_a + 0.14 * amb_a);
+    }
 
     float hl = saturate(highlight);
     float a = saturate(alpha);
@@ -161,16 +166,19 @@ float4 PSCard(VSOut i) : SV_Target {
         float3 card_rgb = lerp(straight_rgb, straight_rgb * 0.65, saturate(dim));
 
         // Silhouette-aware soft drop shadow matching irregular/custom contours
-        float2 sh_uv = (i.px - float2(0.0, key_y) - rect_px.xy) / size_safe;
-        float2 sh_step = ((3.5 + elev * 2.5) * px_scale) / size_safe;
-        float sh_a0 = card_tex.Sample(linear_clamp, saturate(sh_uv)).a;
-        float sh_a1 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2( sh_step.x,  sh_step.y))).a;
-        float sh_a2 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2(-sh_step.x,  sh_step.y))).a;
-        float sh_a3 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2( sh_step.x, -sh_step.y))).a;
-        float sh_a4 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2(-sh_step.x, -sh_step.y))).a;
-        float sh_sil = saturate(sh_a0 * 0.36 + (sh_a1 + sh_a2 + sh_a3 + sh_a4) * 0.16);
-        float sh_gate = (d_key <= 2.0) ? sh_sil : (sh_sil * saturate(1.0 - (d_key - 2.0) / max((18.0 + elev * 8.0) * px_scale, 4.0)));
-        float sil_shadow = shadow_alpha * sh_gate;
+        float sil_shadow = 0.0;
+        if (shadow_strength > 0.001) {
+            float2 sh_uv = (i.px - float2(0.0, key_y) - rect_px.xy) / size_safe;
+            float2 sh_step = ((3.5 + elev * 2.5) * px_scale) / size_safe;
+            float sh_a0 = card_tex.Sample(linear_clamp, saturate(sh_uv)).a;
+            float sh_a1 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2( sh_step.x,  sh_step.y))).a;
+            float sh_a2 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2(-sh_step.x,  sh_step.y))).a;
+            float sh_a3 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2( sh_step.x, -sh_step.y))).a;
+            float sh_a4 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2(-sh_step.x, -sh_step.y))).a;
+            float sh_sil = saturate(sh_a0 * 0.36 + (sh_a1 + sh_a2 + sh_a3 + sh_a4) * 0.16);
+            float sh_gate = (d_key <= 2.0) ? sh_sil : (sh_sil * saturate(1.0 - (d_key - 2.0) / max((18.0 + elev * 8.0) * px_scale, 4.0)));
+            sil_shadow = shadow_alpha * sh_gate;
+        }
 
         float3 out_rgb = float3(0.0, 0.0, 0.0);
         float out_a = sil_shadow;

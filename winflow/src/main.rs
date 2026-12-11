@@ -75,6 +75,8 @@ const POST_RESTORE_MAX_WAIT: Duration = Duration::from_millis(180);
 const POST_RESTORE_POLL_SLICE: Duration = Duration::from_millis(8);
 const PRE_HOLD_WARM_CACHE_MAX_AGE: Duration = Duration::from_millis(250);
 const PRE_HOLD_WARM_CACHE_SIZE_TOLERANCE_PX: i32 = 4;
+const IDLE_TRIM_DELAY: Duration = Duration::from_secs(20);
+const IDLE_MAX_UNPINNED_CACHE: usize = 4;
 const WM_APP_HIDE_OVERLAY: u32 = WM_APP + 2;
 
 struct SingleInstanceGuard(HANDLE);
@@ -1179,6 +1181,9 @@ fn gpu_thread_inner(
     let mut last_hide_posted_gen: u64 = 0;
     let mut trace = TraceLogger::open_if_enabled();
     let mut trace_draw_order_pending = false;
+    let mut last_activity = Instant::now();
+    let mut last_cache_prune = Instant::now();
+    let mut idle_trimmed = false;
 
     loop {
         // Expire any stale pre-hold / post-restore holds cleanly on every iteration
@@ -1188,6 +1193,9 @@ fn gpu_thread_inner(
             surface_state.bump_hold_version();
         }
         if animator.is_empty() && !active_holds.is_empty() {
+            if let Some(ov) = overlay.as_mut() {
+                let _ = ov.ensure_full_size(&gpu);
+            }
             sync_idle_holds_overlay(
                 &gpu,
                 overlay.as_ref(),
@@ -1230,6 +1238,9 @@ fn gpu_thread_inner(
                                 &mut last_hide_posted_gen,
                             );
                         } else {
+                            if let Some(ov) = overlay.as_mut() {
+                                let _ = ov.ensure_full_size(&gpu);
+                            }
                             sync_idle_holds_overlay(
                                 &gpu,
                                 overlay.as_ref(),
@@ -1283,12 +1294,46 @@ fn gpu_thread_inner(
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             } else {
-                match rx.recv() {
-                    Ok(cmd) => Some(cmd),
-                    Err(_) => break,
+                let now_idle = Instant::now();
+                if now_idle.saturating_duration_since(last_cache_prune) >= IDLE_TRIM_DELAY {
+                    cache.prune_unpinned_idle(IDLE_MAX_UNPINNED_CACHE, IDLE_TRIM_DELAY, now_idle);
+                    last_cache_prune = now_idle;
+                }
+                if !idle_trimmed {
+                    let elapsed = now_idle.saturating_duration_since(last_activity);
+                    if elapsed >= IDLE_TRIM_DELAY {
+                        cache.prune_unpinned_idle(
+                            IDLE_MAX_UNPINNED_CACHE,
+                            IDLE_TRIM_DELAY,
+                            now_idle,
+                        );
+                        if let Some(ov) = overlay.as_mut() {
+                            ov.shrink_for_idle(&gpu);
+                        }
+                        gpu.trim_memory();
+                        last_cache_prune = now_idle;
+                        idle_trimmed = true;
+                        match rx.recv() {
+                            Ok(cmd) => Some(cmd),
+                            Err(_) => break,
+                        }
+                    } else {
+                        match rx.recv_timeout(IDLE_TRIM_DELAY - elapsed) {
+                            Ok(cmd) => Some(cmd),
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(cmd) => Some(cmd),
+                        Err(_) => break,
+                    }
                 }
             }
         } else {
+            last_activity = Instant::now();
+            idle_trimmed = false;
             rx.try_recv().ok()
         };
 
@@ -1296,6 +1341,10 @@ fn gpu_thread_inner(
         let mut rendered_this_iter = false;
 
         if let Some(cmd) = first_cmd {
+            if !matches!(cmd, AppCommand::RefreshSnapshot { .. } | AppCommand::DropSnapshot { .. }) {
+                last_activity = Instant::now();
+                idle_trimmed = false;
+            }
             if !process_command(
                 cmd,
                 &mut gpu,
@@ -1328,6 +1377,13 @@ fn gpu_thread_inner(
         while !shutdown {
             match rx.try_recv() {
                 Ok(cmd) => {
+                    if !matches!(
+                        cmd,
+                        AppCommand::RefreshSnapshot { .. } | AppCommand::DropSnapshot { .. }
+                    ) {
+                        last_activity = Instant::now();
+                        idle_trimmed = false;
+                    }
                     if !process_command(
                         cmd,
                         &mut gpu,
@@ -1370,7 +1426,8 @@ fn gpu_thread_inner(
                 active_frame_count = 0;
             }
             if !rendered_this_iter {
-                if let Some(ov) = overlay.as_ref() {
+                if let Some(ov) = overlay.as_mut() {
+                    let _ = ov.ensure_full_size(&gpu);
                     render_dual_composite_frame(
                         &gpu,
                         ov,
@@ -1435,6 +1492,9 @@ fn gpu_thread_inner(
             && !rendered_this_iter
             && (surface_state.anim_surface_dirty || surface_state.hold_needs_update())
         {
+            if let Some(ov) = overlay.as_mut() {
+                let _ = ov.ensure_full_size(&gpu);
+            }
             sync_idle_holds_overlay(
                 &gpu,
                 overlay.as_ref(),
@@ -1789,6 +1849,9 @@ fn process_command(
             *last_shown_gen = (*last_shown_gen).max(g);
         }
         AppCommand::PreHoldFrame { hwnd, rect, ack } => {
+            if let Some(ov) = overlay.as_mut() {
+                let _ = ov.ensure_full_size(gpu);
+            }
             let pre_hold_start = Instant::now();
             let (held, used_cache, elapsed_ms) = handle_pre_hold_frame(
                 hwnd,
@@ -1962,9 +2025,9 @@ fn process_command(
             surface_state.mark_all_clean();
         }
         AppCommand::RefreshSnapshot { hwnd, rect } => {
-            if (!exclude_from_capture_active && (!animator.is_empty() || !active_holds.is_empty()))
-                || animator.is_animating(hwnd)
-                || active_holds.contains_key(&hwnd)
+            // Never contend with active animations or holds on the GPU thread.
+            if !animator.is_empty()
+                || !active_holds.is_empty()
                 || window_cloak::is_concealed(hwnd)
                 || window_cloak::is_window_cloaked(hwnd)
             {
@@ -1974,6 +2037,18 @@ fn process_command(
                 *capturer = DesktopCapturer::new(gpu).ok();
             }
             if let Some(cap) = capturer.as_mut() {
+                if let Some(seq) = cap.try_refresh_dxgi(gpu) {
+                    let Some(clamped_rect) = cap.clamp_window_rect(gpu, rect) else {
+                        return true;
+                    };
+                    if cache.touch_if_matching(hwnd, clamped_rect, seq) {
+                        return true;
+                    }
+                    if let Some(frame) = cap.crop_cached_dxgi(gpu, hwnd, rect) {
+                        cache.insert_with_seq(frame, Some(seq));
+                        return true;
+                    }
+                }
                 if let Some(frame) = cap.capture_window(gpu, hwnd, rect) {
                     cache.insert(frame);
                 }

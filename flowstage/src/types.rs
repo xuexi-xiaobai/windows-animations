@@ -487,6 +487,11 @@ pub trait TextureProvider {
     fn wallpaper(&self) -> Option<&GpuTexture> {
         self.backdrop()
     }
+    /// Monotonic generation incremented whenever the active backdrop/wallpaper texture
+    /// is replaced or updated in place, allowing blur targets to skip redundant passes.
+    fn backdrop_generation(&self) -> u64 {
+        0
+    }
     fn window_texture(&self, hwnd: HwndKey) -> Option<&GpuTexture>;
     fn app_icon(&self, app_id: &AppId) -> Option<&GpuTexture>;
 }

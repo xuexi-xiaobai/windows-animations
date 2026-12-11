@@ -116,6 +116,10 @@ impl<'a> TextureProvider for FrameTextures<'a> {
             .or_else(|| self.capture.desktop_backdrop())
     }
 
+    fn backdrop_generation(&self) -> u64 {
+        self.capture.backdrop_generation()
+    }
+
     fn window_texture(&self, hwnd: HwndKey) -> Option<&GpuTexture> {
         self.capture.window_texture(hwnd)
     }
@@ -448,8 +452,10 @@ fn main() {
     let mut last_tick = Instant::now();
     let mut last_live_refresh = Instant::now();
     let mut needs_redraw = false;
+    let mut last_scene_animating = false;
     let mut idle_since: Option<Instant> = None;
-    let mut idle_trimmed = true;
+    let mut idle_trimmed = false;
+    let mut startup_trim_pending = true;
 
     loop {
         // Pump any pending Win32 messages for our overlay window (mouse move/click/wheel).
@@ -469,6 +475,7 @@ fn main() {
         while let Ok(cmd) = tray_rx.try_recv() {
             match cmd {
                 TrayCommand::TriggerAltTab => {
+                    startup_trim_pending = false;
                     open_session_alt_tab(
                         &gpu,
                         &config,
@@ -493,6 +500,7 @@ fn main() {
                     idle_trimmed = false;
                 }
                 TrayCommand::TriggerMissionControl => {
+                    startup_trim_pending = false;
                     open_session_mission_control(
                         &gpu,
                         &config,
@@ -609,6 +617,7 @@ fn main() {
                 InputEvent::AltTabTrigger { reverse }
                     if matches!(current_mode, OverlayMode::Hidden | OverlayMode::MissionControl) =>
                 {
+                    startup_trim_pending = false;
                     open_session_alt_tab(
                         &gpu,
                         &config,
@@ -635,6 +644,7 @@ fn main() {
                 InputEvent::WinTabTrigger
                     if !matches!(current_mode, OverlayMode::MissionControl) =>
                 {
+                    startup_trim_pending = false;
                     open_session_mission_control(
                         &gpu,
                         &config,
@@ -685,13 +695,22 @@ fn main() {
         // 3. When hidden, trim GPU/capture/swapchain buffers after configured idle delay
         //    (unless `idle_trim_delay_secs == 0` to keep warm), then sleep with 0% CPU/GPU.
         if !animator.is_visible() {
+            last_scene_animating = false;
             let wait_timeout_ms = if config.performance.idle_trim_delay_secs == 0 || idle_trimmed {
                 INFINITE
             } else {
-                let idle_trim_delay = Duration::from_secs(config.performance.idle_trim_delay_secs);
+                let idle_trim_delay = if startup_trim_pending {
+                    Duration::from_secs(config.performance.idle_trim_delay_secs.min(3))
+                } else {
+                    Duration::from_secs(config.performance.idle_trim_delay_secs)
+                };
                 let start = *idle_since.get_or_insert_with(Instant::now);
                 let elapsed = start.elapsed();
                 if elapsed >= idle_trim_delay {
+                    if startup_trim_pending {
+                        let _ = capture.poll_desktop_surface_only(&gpu);
+                        startup_trim_pending = false;
+                    }
                     capture.trim_idle_resources();
                     pipeline.trim_idle_resources();
                     overlay.shrink_for_idle(&gpu);
@@ -722,10 +741,13 @@ fn main() {
         let is_exiting = animator.is_exiting();
         let live_hwnds = animator.active_live_preview_hwnds();
         if !live_hwnds.is_empty() {
-            let (poll_ms, async_ms) = match animator.mode() {
-                OverlayMode::AltTab { .. } => (16u64, 50u64),
-                OverlayMode::MissionControl => (16u64, 120u64),
-                OverlayMode::Hidden => (33u64, 120u64),
+            let (poll_ms, async_ms, allow_pw) = match animator.mode() {
+                OverlayMode::AltTab { .. } => (16u64, 50u64, !is_exiting),
+                OverlayMode::MissionControl if last_scene_animating || is_exiting => {
+                    (50u64, 160u64, false)
+                }
+                OverlayMode::MissionControl => (16u64, 120u64, true),
+                OverlayMode::Hidden => (33u64, 120u64, !is_exiting),
             };
             if now.duration_since(last_live_refresh) >= Duration::from_millis(poll_ms) {
                 last_live_refresh = now;
@@ -734,7 +756,7 @@ fn main() {
                     animator.current_groups(),
                     &live_hwnds,
                     async_ms,
-                    !is_exiting,
+                    allow_pw,
                     animator.active_exit_activated_hwnd(),
                     now,
                 ) {
@@ -762,6 +784,7 @@ fn main() {
         );
 
         if !scene.should_be_visible {
+            last_scene_animating = false;
             overlay.set_pointer_cursor(false);
             overlay.set_interactive(false);
             overlay_active.store(false, Ordering::Release);
@@ -770,6 +793,7 @@ fn main() {
             continue;
         }
 
+        last_scene_animating = scene.is_animating;
         if needs_redraw || scene.is_animating {
             if let Ok(back_buffer) = overlay.back_buffer() {
                 let frame_tex = FrameTextures {
@@ -780,7 +804,10 @@ fn main() {
                     eprintln!("[flowstage] render_scene error: {e}");
                 } else {
                     overlay.set_opacity(scene.overlay_opacity);
-                    let _ = overlay.present(true);
+                    let _ = overlay.present(false);
+                    if scene.is_animating {
+                        OverlayWindow::wait_for_dwm_flush();
+                    }
                 }
             }
             needs_redraw = false;

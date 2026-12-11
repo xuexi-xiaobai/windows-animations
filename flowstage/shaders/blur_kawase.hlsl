@@ -36,14 +36,18 @@ float4 PSDownsample(VSOut i) : SV_Target {
 
 float4 gaussianBlur1D(float2 uv, float2 step_uv, float sigma_in) {
     float sigma = max(sigma_in, 0.35);
+    int radius = min(12, max(1, (int)ceil(sigma * 3.0)));
     float inv_2sigma2 = 0.5 / (sigma * sigma);
-    float3 sum = float3(0.0, 0.0, 0.0);
-    float w_sum = 0.0;
-    for (int k = -12; k <= 12; ++k) {
+    float3 sum = src_tex.Sample(linear_clamp, uv).rgb;
+    float w_sum = 1.0;
+    [loop]
+    for (int k = 1; k <= radius; ++k) {
         float fk = (float)k;
         float w = exp(-(fk * fk) * inv_2sigma2);
-        sum += src_tex.Sample(linear_clamp, uv + step_uv * fk).rgb * w;
-        w_sum += w;
+        float2 d = step_uv * fk;
+        sum += (src_tex.Sample(linear_clamp, uv + d).rgb
+              + src_tex.Sample(linear_clamp, uv - d).rgb) * w;
+        w_sum += 2.0 * w;
     }
     return float4(sum / max(w_sum, 1e-5), 1.0);
 }

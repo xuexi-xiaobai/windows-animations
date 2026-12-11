@@ -152,6 +152,7 @@ pub struct CaptureManager {
     own_overlay_hwnd: Option<HwndKey>,
     allow_dxgi_while_visible: bool,
     topmost_override_since: Option<(HwndKey, Instant)>,
+    backdrop_gen: u64,
 }
 
 impl CaptureManager {
@@ -176,7 +177,16 @@ impl CaptureManager {
             own_overlay_hwnd: None,
             allow_dxgi_while_visible: true,
             topmost_override_since: None,
+            backdrop_gen: 0,
         }
+    }
+
+    pub fn backdrop_generation(&self) -> u64 {
+        self.backdrop_gen
+    }
+
+    pub fn poll_desktop_surface_only(&mut self, gpu: &GpuContext) -> bool {
+        self.poll_desktop_surface_upload(gpu)
     }
 
     pub fn set_overlay_hwnd(&mut self, hwnd: HwndKey) {
@@ -277,6 +287,7 @@ impl CaptureManager {
             self.wallpaper_mtime = mtime;
             self.desktop_surface_captured_at = Some(captured_at);
             self.last_wallpaper_meta_check = Some(captured_at);
+            self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
             true
         } else {
             false
@@ -297,6 +308,7 @@ impl CaptureManager {
         if let Ok(tex) = GpuContext::upload_bgra_bitmap(&gpu.device, &surface) {
             self.wallpaper_tex = Some(tex);
             self.desktop_surface_captured_at = Some(now);
+            self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
         }
     }
 
@@ -390,6 +402,7 @@ impl CaptureManager {
             AcquireOutcome::Updated => {
                 if self.desktop_backdrop.is_some() {
                     self.desktop_backdrop_updated_at = Some(now);
+                    self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
                     can_crop_from_backdrop = true;
                     false
                 } else {
@@ -406,6 +419,7 @@ impl CaptureManager {
                 if let Ok(tex) = GpuContext::upload_bgra_bitmap(&gpu.device, &bmp) {
                     self.desktop_backdrop = Some(CachedTexture::immutable(tex));
                     self.desktop_backdrop_updated_at = Some(Instant::now());
+                    self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
                     can_crop_from_backdrop = true;
                 }
             }
@@ -556,6 +570,7 @@ impl CaptureManager {
 
         if dxgi_updated {
             self.desktop_backdrop_updated_at = Some(now);
+            self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
         }
 
         // Collect all windows across groups sorted by ascending z_order (0 = topmost),
@@ -727,6 +742,7 @@ impl CaptureManager {
         self.topmost_override_since = None;
         self.async_pool.drain_results();
         self.duplicator.release_idle();
+        self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
     }
 }
 

@@ -55,6 +55,8 @@ pub struct DesktopCapturer {
     use_gdi_fallback: bool,
     /// Last time we attempted to initialize DXGI Desktop Duplication.
     last_dxgi_attempt: Instant,
+    /// Monotonic counter incremented only when DXGI acquires a desktop pixel update.
+    desktop_seq: u64,
 }
 
 impl DesktopCapturer {
@@ -76,6 +78,7 @@ impl DesktopCapturer {
                     has_frame: false,
                     use_gdi_fallback: false,
                     last_dxgi_attempt: now,
+                    desktop_seq: 0,
                 })
             }
             Err(_) => Ok(Self {
@@ -86,6 +89,7 @@ impl DesktopCapturer {
                 has_frame: false,
                 use_gdi_fallback: true,
                 last_dxgi_attempt: now,
+                desktop_seq: 0,
             }),
         }
     }
@@ -140,6 +144,75 @@ impl DesktopCapturer {
 
         // Desktop screen coordinates -> monitor-local coordinates, clamped to
         // the active monitor extent.
+        let Some((clamped_rect, x0, y0, x1, y1, crop_w, crop_h)) =
+            self.clamp_window_region(gpu, window_rect)
+        else {
+            return None;
+        };
+
+        if !self.use_gdi_fallback {
+            if self.duplication.is_none() || self.last_desktop.is_none() {
+                let _ = self.recreate(gpu);
+            }
+            if !self.use_gdi_fallback && self.refresh_desktop(gpu) {
+                if let Some(frame) =
+                    self.crop_from_dxgi(gpu, hwnd, clamped_rect, x0, y0, x1, y1, crop_w, crop_h)
+                {
+                    return Some(frame);
+                }
+            }
+        }
+
+        capture_via_gdi_to_vram(gpu, hwnd, clamped_rect, crop_w, crop_h)
+    }
+
+    /// Compute monitor-clamped coordinates for `window_rect`, returning `None` if smaller
+    /// than `MIN_CROP_EDGE`.
+    pub fn clamp_window_rect(&self, gpu: &GpuContext, window_rect: RectPx) -> Option<RectPx> {
+        self.clamp_window_region(gpu, window_rect)
+            .map(|(rect, _, _, _, _, _, _)| rect)
+    }
+
+    /// Poll DXGI Desktop Duplication without allocating per-window textures. Returns
+    /// `Some(desktop_seq)` when DXGI is active with a valid desktop image, or `None` if
+    /// GDI fallback is needed.
+    pub fn try_refresh_dxgi(&mut self, gpu: &GpuContext) -> Option<u64> {
+        if self.desktop_w == 0 || self.desktop_h == 0 {
+            return None;
+        }
+        if self.use_gdi_fallback && self.last_dxgi_attempt.elapsed() >= DXGI_RETRY_INTERVAL {
+            let _ = self.recreate(gpu);
+        }
+        if self.use_gdi_fallback {
+            return None;
+        }
+        if self.duplication.is_none() || self.last_desktop.is_none() {
+            let _ = self.recreate(gpu);
+        }
+        if !self.use_gdi_fallback && self.refresh_desktop(gpu) {
+            Some(self.desktop_seq)
+        } else {
+            None
+        }
+    }
+
+    /// Crop `window_rect` directly from the already-refreshed DXGI desktop texture.
+    pub fn crop_cached_dxgi(
+        &self,
+        gpu: &GpuContext,
+        hwnd: isize,
+        window_rect: RectPx,
+    ) -> Option<CapturedFrame> {
+        let (clamped_rect, x0, y0, x1, y1, crop_w, crop_h) =
+            self.clamp_window_region(gpu, window_rect)?;
+        self.crop_from_dxgi(gpu, hwnd, clamped_rect, x0, y0, x1, y1, crop_w, crop_h)
+    }
+
+    fn clamp_window_region(
+        &self,
+        gpu: &GpuContext,
+        window_rect: RectPx,
+    ) -> Option<(RectPx, u32, u32, u32, u32, u32, u32)> {
         let local_left = window_rect.left - gpu.monitor.rect.left;
         let local_top = window_rect.top - gpu.monitor.rect.top;
         let local_right = window_rect.right - gpu.monitor.rect.left;
@@ -162,21 +235,7 @@ impl DesktopCapturer {
             gpu.monitor.rect.left + x1 as i32,
             gpu.monitor.rect.top + y1 as i32,
         );
-
-        if !self.use_gdi_fallback {
-            if self.duplication.is_none() || self.last_desktop.is_none() {
-                let _ = self.recreate(gpu);
-            }
-            if !self.use_gdi_fallback && self.refresh_desktop(gpu) {
-                if let Some(frame) =
-                    self.crop_from_dxgi(gpu, hwnd, clamped_rect, x0, y0, x1, y1, crop_w, crop_h)
-                {
-                    return Some(frame);
-                }
-            }
-        }
-
-        capture_via_gdi_to_vram(gpu, hwnd, clamped_rect, crop_w, crop_h)
+        Some((clamped_rect, x0, y0, x1, y1, crop_w, crop_h))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -254,7 +313,14 @@ impl DesktopCapturer {
 
             match acquired {
                 Ok(()) => {
-                    let copied = self.copy_desktop_resource(gpu, resource);
+                    let has_desktop_pixels = !self.has_frame
+                        || frame_info.LastPresentTime != 0
+                        || frame_info.TotalMetadataBufferSize > 0;
+                    let copied = if has_desktop_pixels {
+                        self.copy_desktop_resource(gpu, resource)
+                    } else {
+                        false
+                    };
                     // The acquired frame must be released even when the copy
                     // fails, otherwise the next acquire returns ACCESS_LOST.
                     unsafe {
@@ -262,6 +328,7 @@ impl DesktopCapturer {
                     }
                     if copied {
                         self.has_frame = true;
+                        self.desktop_seq = self.desktop_seq.wrapping_add(1);
                     }
                     return self.has_frame;
                 }

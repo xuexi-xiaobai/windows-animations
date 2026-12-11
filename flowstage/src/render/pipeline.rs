@@ -8,7 +8,7 @@ use crate::types::{
 };
 use std::ffi::{c_void, CString};
 use std::mem::size_of;
-use windows::core::{Result, PCSTR};
+use windows::core::{Interface, Result, PCSTR};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
@@ -139,6 +139,18 @@ impl RenderTarget2D {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BlurCacheKey {
+    source_ptr: usize,
+    source_gen: u64,
+    source_w: u32,
+    source_h: u32,
+    target_w: u32,
+    target_h: u32,
+    blur_q: u32,
+    force_deep: bool,
+}
+
 struct BlurTargets {
     base_width: u32,
     base_height: u32,
@@ -148,6 +160,7 @@ struct BlurTargets {
     quarter_b: RenderTarget2D,
     eighth: RenderTarget2D,
     eighth_b: RenderTarget2D,
+    cached_key: Option<BlurCacheKey>,
 }
 
 impl BlurTargets {
@@ -163,6 +176,7 @@ impl BlurTargets {
             quarter_b: RenderTarget2D::new(device, (w / 4).max(1), (h / 4).max(1))?,
             eighth: RenderTarget2D::new(device, (w / 8).max(1), (h / 8).max(1))?,
             eighth_b: RenderTarget2D::new(device, (w / 8).max(1), (h / 8).max(1))?,
+            cached_key: None,
         })
     }
 }
@@ -571,9 +585,11 @@ impl RenderPipeline {
                         self.blur_targets = Some(BlurTargets::new(&gpu.device, target_w, target_h)?);
                     }
                     if self.blur_targets.is_some() {
+                        let backdrop_gen = textures.backdrop_generation();
                         let plan = self.run_gaussian_frosted_blur(
                             ctx,
                             backdrop_tex,
+                            backdrop_gen,
                             scene.blur_strength,
                             force_deep,
                         )?;
@@ -1095,9 +1111,10 @@ impl RenderPipeline {
     }
 
     unsafe fn run_gaussian_frosted_blur(
-        &self,
+        &mut self,
         ctx: &ID3D11DeviceContext,
         backdrop: &GpuTexture,
+        backdrop_gen: u64,
         blur_strength: f32,
         force_deep: bool,
     ) -> Result<ProgressiveBlurPlan> {
@@ -1108,7 +1125,27 @@ impl RenderPipeline {
             return Ok(plan);
         }
 
+        let effective_strength = if force_deep {
+            blur_strength.max(0.85).clamp(0.0, 1.0)
+        } else {
+            blur_strength.clamp(0.0, 1.0)
+        };
+        let blur_q = (effective_strength * 512.0).round() as u32;
         let bt = self.blur_targets.as_ref().unwrap();
+        let cache_key = BlurCacheKey {
+            source_ptr: backdrop.texture.as_raw() as usize,
+            source_gen: backdrop_gen,
+            source_w: backdrop.width,
+            source_h: backdrop.height,
+            target_w: bt.base_width,
+            target_h: bt.base_height,
+            blur_q,
+            force_deep,
+        };
+        if bt.cached_key == Some(cache_key) {
+            return Ok(plan);
+        }
+
         let need_quarter_ds = plan.run_quarter.is_some() || plan.run_eighth.is_some();
         let need_eighth_ds = plan.run_eighth.is_some();
 
@@ -1217,6 +1254,9 @@ impl RenderPipeline {
 
         unbind_srv0(ctx);
         ctx.OMSetRenderTargets(None, None);
+        if let Some(bt) = self.blur_targets.as_mut() {
+            bt.cached_key = Some(cache_key);
+        }
         Ok(plan)
     }
 

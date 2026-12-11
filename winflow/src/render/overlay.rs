@@ -374,6 +374,7 @@ pub struct DirectCompOverlay {
     rect: RectPx,
     width: u32,
     height: u32,
+    is_shrunk_idle: bool,
 }
 
 impl DirectCompOverlay {
@@ -456,6 +457,7 @@ impl DirectCompOverlay {
                 rect,
                 width,
                 height,
+                is_shrunk_idle: false,
             })
         }
     }
@@ -573,6 +575,7 @@ impl DirectCompOverlay {
             self.rect = overlay_rect;
             self.width = width;
             self.height = height;
+            self.is_shrunk_idle = false;
 
             self.clear_hold_transparent(&gpu.context);
             self.clear_anim_transparent(&gpu.context);
@@ -582,6 +585,76 @@ impl DirectCompOverlay {
         }
 
         Ok(())
+    }
+
+    /// Shrink both swap chains to 1x1 while idle so hybrid-GPU systems reclaim ~60 MB of
+    /// shared system memory without destroying the DirectComposition visual tree.
+    pub fn shrink_for_idle(&mut self, gpu: &GpuContext) {
+        if self.is_shrunk_idle {
+            return;
+        }
+        unsafe {
+            gpu.context.ClearState();
+            gpu.context.Flush();
+            self.hold_rtv = None;
+            self.anim_rtv = None;
+
+            let resized_hold = self
+                .hold_swap_chain
+                .ResizeBuffers(
+                    2,
+                    1,
+                    1,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .is_ok();
+            let resized_anim = self
+                .anim_swap_chain
+                .ResizeBuffers(
+                    2,
+                    1,
+                    1,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .is_ok();
+
+            if resized_hold {
+                if let Ok(rtv) = create_backbuffer_rtv(&gpu.device, &self.hold_swap_chain) {
+                    gpu.context
+                        .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+                    let _ = self.hold_swap_chain.Present(0, DXGI_PRESENT(0));
+                    self.hold_rtv = Some(rtv);
+                }
+            }
+            if resized_anim {
+                if let Ok(rtv) = create_backbuffer_rtv(&gpu.device, &self.anim_swap_chain) {
+                    gpu.context
+                        .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+                    let _ = self.anim_swap_chain.Present(0, DXGI_PRESENT(0));
+                    self.anim_rtv = Some(rtv);
+                }
+            }
+
+            if resized_hold && resized_anim {
+                let _ = self.dcomp_device.Commit();
+                self.is_shrunk_idle = true;
+            } else {
+                // Recover back to full size if partial resize failed.
+                let _ = self.resize(gpu, self.rect);
+            }
+        }
+    }
+
+    /// Restore both swap chains from 1x1 idle buffers back to full overlay size before
+    /// rendering an animation or pre-hold frame.
+    pub fn ensure_full_size(&mut self, gpu: &GpuContext) -> Result<bool> {
+        if !self.is_shrunk_idle {
+            return Ok(false);
+        }
+        self.resize(gpu, self.rect)?;
+        Ok(true)
     }
 }
 

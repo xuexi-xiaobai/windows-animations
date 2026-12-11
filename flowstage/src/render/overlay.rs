@@ -305,6 +305,15 @@ impl OverlayWindow {
         }
     }
 
+    /// Pace an active animation loop to one DWM composition cycle without DXGI
+    /// `Present(1)` flip-queue stalling on hybrid GPUs.
+    pub fn wait_for_dwm_flush() {
+        let flushed = unsafe { DwmFlush() };
+        if flushed.is_err() {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+
     pub fn clear_and_present_transparent(&mut self, gpu: &GpuContext) -> Result<()> {
         if self.is_shrunk_idle {
             return Ok(());
