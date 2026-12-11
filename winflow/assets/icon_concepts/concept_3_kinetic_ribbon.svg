@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgC" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E1B4B"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#090D18"/>
+    </linearGradient>
+    <linearGradient id="rib1" x1="48" y1="76" x2="104" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="rib2" x1="90" y1="184" x2="168" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="rib3" x1="160" y1="186" x2="208" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+    <linearGradient id="outerRimC" x1="24" y1="24" x2="232" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#A855F7" stop-opacity="0.55"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bgC)" stroke="url(#outerRimC)" stroke-width="3"/>
+  <ellipse cx="128" cy="134" rx="78" ry="56" fill="#3B82F6" opacity="0.16"/>
+  <!-- Continuous symmetric fluid W ribbon -->
+  <path d="M 52 80 C 66 124, 78 158, 90 180 C 94 187, 102 187, 106 180 L 128 118"
+        fill="none" stroke="url(#rib1)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 100 182 C 110 156, 118 126, 124 106 C 126 98, 130 98, 132 106 C 138 126, 146 156, 156 182"
+        fill="none" stroke="url(#rib2)" stroke-width="25" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 150 180 C 154 187, 162 187, 166 180 C 178 158, 190 124, 204 80"
+        fill="none" stroke="url(#rib3)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Crisp luminous center highlight along the continuous W wave -->
+  <path d="M 54 82 C 68 128, 82 164, 96 182 C 110 154, 120 118, 128 102 C 136 118, 146 154, 160 182 C 174 164, 188 128, 202 82"
+        fill="none" stroke="#FFFFFF" stroke-opacity="0.40" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

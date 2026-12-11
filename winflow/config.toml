@@ -1,0 +1,35 @@
+﻿# WinFlow configuration file
+
+[general]
+enabled = true
+disable_native_animations = true
+skip_fullscreen_apps = true
+snapshot_refresh_ms = 300
+excluded_processes = [
+    "ShellExperienceHost.exe",
+    "StartMenuExperienceHost.exe",
+    "SearchHost.exe",
+    "TextInputHost.exe",
+    "LockApp.exe",
+    "ScreenClippingHost.exe",
+    "Taskmgr.exe",
+]
+
+[minimize]
+enabled = true
+# Supported styles: "genie", "spring_scale"
+style = "genie"
+duration_ms = 350
+
+[restore]
+enabled = true
+# Supported styles: "genie", "spring_scale"
+style = "genie"
+duration_ms = 350
+
+[close]
+enabled = true
+# Supported styles: "spring_scale" (physical scale + fade out)
+style = "spring_scale"
+duration_ms = 520
+animate_hide_to_tray = true

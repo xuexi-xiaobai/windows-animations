@@ -1,0 +1,464 @@
+//! DXGI Desktop Duplication capture path.
+//!
+//! Frames are acquired straight into GPU memory and cropped with
+//! `CopySubresourceRegion`, so no pixel data ever crosses the CPU boundary.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::time::{Duration, Instant};
+
+use windows::core::{Error, Interface, Result};
+use windows::Win32::Foundation::{E_POINTER, HWND};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+};
+
+use crate::gpu::GpuContext;
+use crate::types::{CapturedFrame, RectPx};
+
+/// Minimum crop edge length in physical pixels. Anything smaller is not worth
+/// presenting and would only produce degenerate textures.
+const MIN_CROP_EDGE: u32 = 16;
+
+/// First-frame acquire timeout: give the compositor a chance to produce the
+/// initial desktop image. Later frames poll with a zero timeout because the
+/// previous image is already cached in VRAM.
+const FIRST_FRAME_TIMEOUT_MS: u32 = 16;
+const DXGI_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Full-monitor desktop duplication plus automatic GDI DWM-screen fallback.
+///
+/// Prefers DXGI Desktop Duplication (pure GPU zero-copy). When the desktop is
+/// locked (`E_ACCESSDENIED`) or another driver temporarily contests duplication,
+/// falls back to copying the DWM-composited desktop rectangle into VRAM and
+/// automatically retries DXGI every few seconds (e.g. right after unlock).
+pub struct DesktopCapturer {
+    duplication: Option<IDXGIOutputDuplication>,
+    /// Full-monitor texture (`B8G8R8A8_UNORM`) reused every frame so the copy
+    /// target is never re-allocated.
+    last_desktop: Option<ID3D11Texture2D>,
+    desktop_w: u32,
+    desktop_h: u32,
+    /// Whether `last_desktop` holds at least one acquired desktop image.
+    has_frame: bool,
+    /// Set to true if DXGI Desktop Duplication is temporarily unavailable.
+    use_gdi_fallback: bool,
+    /// Last time we attempted to initialize DXGI Desktop Duplication.
+    last_dxgi_attempt: Instant,
+}
+
+impl DesktopCapturer {
+    /// Create the capturer: tries DXGI Desktop Duplication first, falling back cleanly
+    /// to DWM screen BitBlt -> VRAM upload when DXGI duplication is contested/denied.
+    pub fn new(gpu: &GpuContext) -> Result<Self> {
+        let desktop_w = gpu.monitor.width.max(1);
+        let desktop_h = gpu.monitor.height.max(1);
+        let now = Instant::now();
+
+        match unsafe { gpu.output.DuplicateOutput(&gpu.device) } {
+            Ok(duplication) => {
+                let last_desktop = create_bgra_texture(gpu, desktop_w, desktop_h)?;
+                Ok(Self {
+                    duplication: Some(duplication),
+                    last_desktop: Some(last_desktop),
+                    desktop_w,
+                    desktop_h,
+                    has_frame: false,
+                    use_gdi_fallback: false,
+                    last_dxgi_attempt: now,
+                })
+            }
+            Err(_) => Ok(Self {
+                duplication: None,
+                last_desktop: None,
+                desktop_w,
+                desktop_h,
+                has_frame: false,
+                use_gdi_fallback: true,
+                last_dxgi_attempt: now,
+            }),
+        }
+    }
+
+    /// Returns true if using DXGI zero-copy duplication, false if using GDI -> VRAM upload.
+    pub fn is_dxgi_active(&self) -> bool {
+        !self.use_gdi_fallback && self.duplication.is_some()
+    }
+
+    /// Rebuild the duplication interface and desktop texture after display
+    /// topology changes or `DXGI_ERROR_ACCESS_LOST`.
+    pub fn recreate(&mut self, gpu: &GpuContext) -> Result<()> {
+        // Drop the stale duplication before re-acquiring it; DXGI allows only
+        // one duplication per output.
+        self.duplication = None;
+        self.last_desktop = None;
+        self.has_frame = false;
+        self.desktop_w = gpu.monitor.width.max(1);
+        self.desktop_h = gpu.monitor.height.max(1);
+        self.last_dxgi_attempt = Instant::now();
+
+        match unsafe { gpu.output.DuplicateOutput(&gpu.device) } {
+            Ok(duplication) => {
+                let last_desktop = create_bgra_texture(gpu, self.desktop_w, self.desktop_h)?;
+                self.duplication = Some(duplication);
+                self.last_desktop = Some(last_desktop);
+                self.use_gdi_fallback = false;
+                Ok(())
+            }
+            Err(_) => {
+                self.use_gdi_fallback = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Capture the region of the desktop currently covered by `window_rect` into GPU VRAM.
+    pub fn capture_window(
+        &mut self,
+        gpu: &GpuContext,
+        hwnd: isize,
+        window_rect: RectPx,
+    ) -> Option<CapturedFrame> {
+        if self.desktop_w == 0 || self.desktop_h == 0 {
+            return None;
+        }
+
+        // Periodically retry DXGI Desktop Duplication after lock-screen / UAC / remote disconnect.
+        if self.use_gdi_fallback && self.last_dxgi_attempt.elapsed() >= DXGI_RETRY_INTERVAL {
+            let _ = self.recreate(gpu);
+        }
+
+        // Desktop screen coordinates -> monitor-local coordinates, clamped to
+        // the active monitor extent.
+        let local_left = window_rect.left - gpu.monitor.rect.left;
+        let local_top = window_rect.top - gpu.monitor.rect.top;
+        let local_right = window_rect.right - gpu.monitor.rect.left;
+        let local_bottom = window_rect.bottom - gpu.monitor.rect.top;
+
+        let x0 = local_left.clamp(0, self.desktop_w as i32) as u32;
+        let y0 = local_top.clamp(0, self.desktop_h as i32) as u32;
+        let x1 = local_right.clamp(0, self.desktop_w as i32) as u32;
+        let y1 = local_bottom.clamp(0, self.desktop_h as i32) as u32;
+
+        let crop_w = x1.saturating_sub(x0);
+        let crop_h = y1.saturating_sub(y0);
+        if crop_w < MIN_CROP_EDGE || crop_h < MIN_CROP_EDGE {
+            return None;
+        }
+
+        let clamped_rect = RectPx::new(
+            gpu.monitor.rect.left + x0 as i32,
+            gpu.monitor.rect.top + y0 as i32,
+            gpu.monitor.rect.left + x1 as i32,
+            gpu.monitor.rect.top + y1 as i32,
+        );
+
+        if !self.use_gdi_fallback {
+            if self.duplication.is_none() || self.last_desktop.is_none() {
+                let _ = self.recreate(gpu);
+            }
+            if !self.use_gdi_fallback && self.refresh_desktop(gpu) {
+                if let Some(frame) =
+                    self.crop_from_dxgi(gpu, hwnd, clamped_rect, x0, y0, x1, y1, crop_w, crop_h)
+                {
+                    return Some(frame);
+                }
+            }
+        }
+
+        capture_via_gdi_to_vram(gpu, hwnd, clamped_rect, crop_w, crop_h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn crop_from_dxgi(
+        &self,
+        gpu: &GpuContext,
+        hwnd: isize,
+        rect: RectPx,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+        crop_w: u32,
+        crop_h: u32,
+    ) -> Option<CapturedFrame> {
+        let cropped = create_bgra_texture(gpu, crop_w, crop_h).ok()?;
+        let last_desktop = self.last_desktop.as_ref()?;
+
+        let box_region = D3D11_BOX {
+            left: x0,
+            top: y0,
+            front: 0,
+            right: x1,
+            bottom: y1,
+            back: 1,
+        };
+        unsafe {
+            gpu.context.CopySubresourceRegion(
+                &cropped,
+                0,
+                0,
+                0,
+                0,
+                last_desktop,
+                0,
+                Some(&box_region),
+            );
+        }
+
+        let srv = create_srv(gpu, &cropped).ok()?;
+
+        Some(CapturedFrame {
+            hwnd,
+            rect,
+            width: crop_w,
+            height: crop_h,
+            texture: cropped,
+            srv,
+            captured_at: Instant::now(),
+        })
+    }
+
+    /// Refresh `last_desktop` from the duplication interface.
+    ///
+    /// Returns `true` when a usable full-desktop image is available (either
+    /// freshly copied or still valid from an earlier frame).
+    fn refresh_desktop(&mut self, gpu: &GpuContext) -> bool {
+        for attempt in 0..2 {
+            // Clone inside the loop and drop before `recreate` so DXGI releases
+            // the stale duplication before acquiring a new one on the same output.
+            let Some(duplication) = self.duplication.clone() else {
+                return false;
+            };
+
+            let timeout = if self.has_frame {
+                0
+            } else {
+                FIRST_FRAME_TIMEOUT_MS
+            };
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+
+            let acquired =
+                unsafe { duplication.AcquireNextFrame(timeout, &mut frame_info, &mut resource) };
+
+            match acquired {
+                Ok(()) => {
+                    let copied = self.copy_desktop_resource(gpu, resource);
+                    // The acquired frame must be released even when the copy
+                    // fails, otherwise the next acquire returns ACCESS_LOST.
+                    unsafe {
+                        let _ = duplication.ReleaseFrame();
+                    }
+                    if copied {
+                        self.has_frame = true;
+                    }
+                    return self.has_frame;
+                }
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    // Desktop unchanged: reuse the cached full-desktop texture.
+                    return self.has_frame;
+                }
+                Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
+                    drop(duplication);
+                    if attempt == 0 && self.recreate(gpu).is_ok() {
+                        continue;
+                    }
+                    return false;
+                }
+                Err(_) => {
+                    return self.has_frame;
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Copy the acquired desktop resource into `last_desktop`.
+    fn copy_desktop_resource(&mut self, gpu: &GpuContext, resource: Option<IDXGIResource>) -> bool {
+        let Some(resource) = resource else {
+            return false;
+        };
+        let Some(last_desktop) = self.last_desktop.as_ref() else {
+            return false;
+        };
+        let Ok(desktop_texture) = resource.cast::<ID3D11Texture2D>() else {
+            return false;
+        };
+
+        unsafe {
+            gpu.context.CopyResource(last_desktop, &desktop_texture);
+        }
+        true
+    }
+}
+
+/// Allocate a monitor-sized or crop-sized BGRA texture that can be sampled.
+fn create_bgra_texture(gpu: &GpuContext, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+
+    let mut texture: Option<ID3D11Texture2D> = None;
+    unsafe {
+        gpu.device
+            .CreateTexture2D(&desc, None, Some(&mut texture))?;
+    }
+    texture.ok_or_else(|| Error::from(E_POINTER))
+}
+
+/// Create a default shader resource view for a captured texture.
+fn create_srv(gpu: &GpuContext, texture: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
+    let mut srv: Option<ID3D11ShaderResourceView> = None;
+    unsafe {
+        gpu.device
+            .CreateShaderResourceView(texture, None, Some(&mut srv))?;
+    }
+    srv.ok_or_else(|| Error::from(E_POINTER))
+}
+
+/// Fallback capture path: copies the DWM-composited desktop region directly into a
+/// top-down 32-bit BGRA DIB and uploads once into an immutable `ID3D11Texture2D`.
+/// Works universally across Edge, Electron, UWP, and remote-desktop environments.
+fn capture_via_gdi_to_vram(
+    gpu: &GpuContext,
+    hwnd: isize,
+    rect: RectPx,
+    width: u32,
+    height: u32,
+) -> Option<CapturedFrame> {
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                // Negative height produces a top-down DIB matching D3D11 UV (0,0) = top-left.
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbitmap = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) if !bmp.is_invalid() && !bits.is_null() => bmp,
+            _ => {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                return None;
+            }
+        };
+
+        let old_obj = SelectObject(mem_dc, hbitmap);
+        let blt_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            screen_dc,
+            rect.left,
+            rect.top,
+            SRCCOPY,
+        )
+        .is_ok();
+
+        let frame = if blt_ok {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: bits as *const c_void,
+                SysMemPitch: width * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            if gpu
+                .device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut texture))
+                .is_ok()
+            {
+                if let Some(tex) = texture {
+                    if let Ok(srv) = create_srv(gpu, &tex) {
+                        Some(CapturedFrame {
+                            hwnd,
+                            rect,
+                            width,
+                            height,
+                            texture: tex,
+                            srv,
+                            captured_at: Instant::now(),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(hbitmap);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+
+        frame
+    }
+}

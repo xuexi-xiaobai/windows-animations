@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgB" x1="20" y1="20" x2="236" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#172554"/>
+      <stop offset="100%" stop-color="#090D1A"/>
+    </linearGradient>
+    <linearGradient id="pane1" x1="40" y1="110" x2="150" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#4F46E5" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="pane2" x1="65" y1="75" x2="185" y2="195" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0.52"/>
+    </linearGradient>
+    <linearGradient id="pane3" x1="90" y1="40" x2="218" y2="175" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="paneShine" x1="92" y1="42" x2="200" y2="150" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <!-- Squircle container -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bgB)" stroke="#3B82F6" stroke-opacity="0.3" stroke-width="2"/>
+  <!-- Trail Pane 1 (smallest / earliest spring frame) -->
+  <rect x="44" y="128" width="92" height="80" rx="18" fill="url(#pane1)" stroke="#A5B4FC" stroke-opacity="0.45" stroke-width="2"/>
+  <!-- Trail Pane 2 (mid-flight glass frame) -->
+  <rect x="66" y="86" width="114" height="98" rx="22" fill="url(#pane2)" stroke="#7DD3FC" stroke-opacity="0.65" stroke-width="2.5"/>
+  <!-- Front Hero Pane 3 (crisp final window) -->
+  <rect x="90" y="44" width="124" height="108" rx="24" fill="url(#pane3)" stroke="#E0F2FE" stroke-opacity="0.88" stroke-width="3"/>
+  <!-- Specular glass sweep -->
+  <path d="M 114 47 L 190 47 Q 211 47 211 68 L 211 96 Q 152 110 93 90 L 93 68 Q 93 47 114 47 Z" fill="url(#paneShine)"/>
+  <!-- Minimalist header bar inside front window -->
+  <line x1="94" y1="76" x2="210" y2="76" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2.5"/>
+  <circle cx="114" cy="61" r="4.5" fill="#FFFFFF" fill-opacity="0.9"/>
+  <circle cx="130" cy="61" r="4.5" fill="#FFFFFF" fill-opacity="0.6"/>
+  <rect x="158" y="57" width="34" height="8" rx="4" fill="#FFFFFF" fill-opacity="0.42"/>
+  <!-- Clean inner content bar -->
+  <rect x="112" y="94" width="76" height="14" rx="7" fill="#FFFFFF" fill-opacity="0.28"/>
+  <rect x="112" y="118" width="48" height="12" rx="6" fill="#FFFFFF" fill-opacity="0.20"/>
+</svg>

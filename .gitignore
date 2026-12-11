@@ -1,0 +1,28 @@
+# Rust build artifacts
+**/target/
+**/*.rs.bk
+
+# Compiled binaries and debug symbols
+*.exe
+*.pdb
+*.dll
+*.lib
+*.exp
+
+# Generated test outputs, logs, and media recordings
+*.mp4
+*.mkv
+*.avi
+*.gif
+*.bmp
+*.log
+winflow/e2e_result.txt
+winflow/test_cases/*.png
+winflow/test_cases/*.txt
+flowstage/verify_out/
+
+# Editor / OS temp files
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak

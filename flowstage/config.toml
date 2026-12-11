@@ -1,0 +1,77 @@
+# FlowStage Configuration (hot-reloaded from tray menu)
+
+[general]
+enabled = true
+# Request UAC administrator privileges on startup so hotkeys and captures work
+# reliably over elevated (Administrator) windows.
+run_as_admin = true
+# Exclude overlay from screen capture (WDA_EXCLUDEFROMCAPTURE).
+# Override via CLI flag `--allow-capture` when recording demos.
+exclude_from_capture = true
+# Extra process names (case-insensitive) to exclude from switcher/overview
+excluded_processes = [
+    "winflow.exe",
+    "flowstage.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+]
+
+[hotkeys]
+intercept_alt_tab = true
+intercept_win_tab = true
+# Allow Alt+` (backtick) to cycle sub-windows of the selected app in Alt+Tab
+intercept_alt_backtick = true
+
+[alt_tab]
+# Logical icon size (dp, scaled automatically by monitor DPI)
+icon_size_dp = 68.0
+icon_spacing_dp = 16.0
+# Delay (ms) before hovering an app icon expands its windows above the HUD
+hover_expand_delay_ms = 110
+# Max logical width/height for each hover preview card above the icon strip
+preview_card_max_width_dp = 300.0
+preview_card_max_height_dp = 190.0
+# Show app name label below the active icon
+show_app_label = true
+
+[mission_control]
+# Stack multiple windows of the same app together (macOS "Group windows by application")
+group_by_app = true
+# Minimum windows in an app group to render as a staggered stack
+stack_min_windows = 2
+# Offset per stacked card layer (dp)
+stack_offset_x_dp = 20.0
+stack_offset_y_dp = -16.0
+# Background Dual-Kawase blur intensity (0.0 .. 1.0)
+backdrop_blur = 0.85
+# Background dark tint alpha (0.0 .. 1.0)
+backdrop_dim = 0.42
+# Preserve each window's native Windows 11 corners & custom silhouette (true)
+# or force uniform card_corner_radius_dp (false)
+preserve_native_corners = true
+# Fallback card corner radius (dp) when preserve_native_corners = false
+card_corner_radius_dp = 12.0
+
+[animation]
+# Snappy critically/lightly damped spring parameters tuned for 180Hz macOS feel
+# Entry/exit spring stiffness & damping (faster presets: e.g. 650/48 or 800/54)
+spring_stiffness = 460.0
+spring_damping = 40.0
+# Faster spring for hover expansion & stack fan-out (faster presets: e.g. 650/48 or 800/54)
+hover_stiffness = 560.0
+hover_damping = 44.0
+# Target render cadence cap (0 = auto match monitor refresh rate)
+max_fps = 0
+
+[performance]
+# Seconds of idle time while hidden before trimming GPU/capture memory (0 = keep warm for instant wake)
+idle_trim_delay_secs = 30
+# Max wait (ms) for occluded background windows before rendering Frame 0
+initial_capture_wait_ms = 25
+# Extra max wait (ms) ONLY when desktop-visible windows (e.g. Electron behind foreground) still lack a texture
+visible_capture_wait_ms = 160
+# Seconds between asynchronous background refreshes of desktop icons/wallpaper (0 = only when wallpaper file changes)
+desktop_surface_refresh_secs = 30
