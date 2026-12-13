@@ -459,6 +459,10 @@ impl MouseClickState {
         }
     }
 
+    pub fn set_work_rect(&mut self, work_rect: RectPx) {
+        self.work_rect = work_rect;
+    }
+
     pub fn process_mouse(
         &mut self,
         msg: u32,
@@ -554,6 +558,17 @@ impl HookHandle {
             if let Some(active) = guard.active.as_mut() {
                 if active.generation == self.generation {
                     active.machine.set_hotkeys(hotkeys);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn update_work_rect(&self, work_rect: RectPx) {
+        if let Ok(mut guard) = hook_state().lock() {
+            if let Some(active) = guard.active.as_mut() {
+                if active.generation == self.generation {
+                    active.mouse.set_work_rect(work_rect);
                 }
             }
         }
@@ -1294,5 +1309,21 @@ mod tests {
         let d_tab3 = sm.process_key(key_event(VK_TAB, KeyTransition::Down), false, true);
         assert!(d_tab3.swallow);
         assert!(d_tab3.inject_alt_mask);
+    }
+
+    #[test]
+    fn mouse_work_rect_updates_dynamically_for_late_taskbar() {
+        // Simulates startup before taskbar AppBar registration: full monitor rect
+        let mut mouse = MouseClickState::new(RectPx::new(0, 0, 1920, 1080));
+        let (swallow_before, _) = mouse.process_mouse(WM_LBUTTONDOWN, 960, 1050, false, true, true);
+        assert!(swallow_before);
+        let _ = mouse.process_mouse(WM_LBUTTONUP, 960, 1050, false, true, true);
+
+        // Once taskbar registers its work area, clicks in taskbar band pass through
+        mouse.set_work_rect(RectPx::new(0, 0, 1920, 1032));
+        let (swallow_after, ev_after) =
+            mouse.process_mouse(WM_LBUTTONDOWN, 960, 1050, false, true, true);
+        assert!(!swallow_after);
+        assert_eq!(ev_after, None);
     }
 }

@@ -153,7 +153,7 @@ impl RectF {
 }
 
 /// Primary monitor geometry, DPI scale, and refresh rate.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonitorInfo {
     pub rect: RectPx,
     pub work_rect: RectPx,
@@ -302,6 +302,7 @@ pub enum TrayCommand {
     ToggleAutoStart,
     RestartAsAdmin,
     ReloadConfig,
+    WorkAreaMaybeChanged,
     Exit,
 }
 
@@ -425,6 +426,11 @@ pub struct RenderScene {
     pub window_cards: Vec<WindowCardPose>,
     pub group_badges: Vec<GroupBadgePose>,
     pub is_animating: bool,
+    /// True only during full-screen Mission Control enter/exit layout flight where a half-res
+    /// hardware-scaled DComp motion surface is visually imperceptible; false during settled hover
+    /// highlights, title pill fades, dwell timers, and stack expand/collapse so stationary windows
+    /// stay razor-sharp at native monitor resolution.
+    pub allow_half_res_motion: bool,
     pub should_be_visible: bool,
 }
 
@@ -442,6 +448,7 @@ impl Default for RenderScene {
             window_cards: Vec::new(),
             group_badges: Vec::new(),
             is_animating: false,
+            allow_half_res_motion: false,
             should_be_visible: false,
         }
     }

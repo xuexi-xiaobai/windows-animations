@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use windows::core::{Error, Interface, Result};
 use windows::Win32::Foundation::{E_POINTER, HWND};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_RESOURCE_MISC_GENERATE_MIPS,
     D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -99,6 +100,24 @@ impl DesktopCapturer {
         !self.use_gdi_fallback && self.duplication.is_some()
     }
 
+    /// Release DXGI duplication session and staging desktop texture while idle
+    /// so shared hybrid-GPU memory drops to minimum until the next capture.
+    pub fn release_idle(&mut self) {
+        self.duplication = None;
+        self.last_desktop = None;
+        self.has_frame = false;
+    }
+
+    /// Re-acquire DXGI Desktop Duplication during hover/keydown pre-warm so
+    /// cold wake after idle trim never blocks Frame 0 of the next animation.
+    pub fn ensure_ready(&mut self, gpu: &GpuContext) {
+        if !self.use_gdi_fallback && (self.duplication.is_none() || self.last_desktop.is_none()) {
+            if self.recreate(gpu).is_ok() {
+                let _ = self.refresh_desktop(gpu);
+            }
+        }
+    }
+
     /// Rebuild the duplication interface and desktop texture after display
     /// topology changes or `DXGI_ERROR_ACCESS_LOST`.
     pub fn recreate(&mut self, gpu: &GpuContext) -> Result<()> {
@@ -163,6 +182,7 @@ impl DesktopCapturer {
             }
         }
 
+        eprintln!("winflow: capture fallback mode=DWM-BitBlt->VRAM");
         capture_via_gdi_to_vram(gpu, hwnd, clamped_rect, crop_w, crop_h)
     }
 
@@ -251,7 +271,8 @@ impl DesktopCapturer {
         crop_w: u32,
         crop_h: u32,
     ) -> Option<CapturedFrame> {
-        let cropped = create_bgra_texture(gpu, crop_w, crop_h).ok()?;
+        let mip_levels = compute_mip_levels(crop_w, crop_h);
+        let cropped = create_captured_texture(gpu, crop_w, crop_h, mip_levels).ok()?;
         let last_desktop = self.last_desktop.as_ref()?;
 
         let box_region = D3D11_BOX {
@@ -276,6 +297,11 @@ impl DesktopCapturer {
         }
 
         let srv = create_srv(gpu, &cropped).ok()?;
+        if mip_levels > 1 {
+            unsafe {
+                gpu.context.GenerateMips(&srv);
+            }
+        }
 
         Some(CapturedFrame {
             hwnd,
@@ -371,12 +397,35 @@ impl DesktopCapturer {
     }
 }
 
-/// Allocate a monitor-sized or crop-sized BGRA texture that can be sampled.
+/// Cap mipmap chain depth for captured windows so minification (especially
+/// maximized windows shrinking into the Genie funnel) hits iGPU L2/L3 cache
+/// instead of thrashing shared memory across a 15+ MB mip-0 surface.
+fn compute_mip_levels(width: u32, height: u32) -> u32 {
+    if width < 256 || height < 256 {
+        return 1;
+    }
+    let min_dim = width.min(height);
+    let levels = 32u32.saturating_sub(min_dim.leading_zeros());
+    levels.clamp(1, 5)
+}
+
+/// Allocate a monitor-sized BGRA texture (single mip) that can be sampled.
 fn create_bgra_texture(gpu: &GpuContext, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+    create_captured_texture(gpu, width, height, 1)
+}
+
+/// Allocate a cropped window BGRA texture with optional hardware mipmap chain.
+fn create_captured_texture(
+    gpu: &GpuContext,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+) -> Result<ID3D11Texture2D> {
+    let generate_mips = mip_levels > 1;
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
-        MipLevels: 1,
+        MipLevels: mip_levels,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
         SampleDesc: DXGI_SAMPLE_DESC {
@@ -384,9 +433,17 @@ fn create_bgra_texture(gpu: &GpuContext, width: u32, height: u32) -> Result<ID3D
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        BindFlags: if generate_mips {
+            (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32
+        } else {
+            D3D11_BIND_SHADER_RESOURCE.0 as u32
+        },
         CPUAccessFlags: 0,
-        MiscFlags: 0,
+        MiscFlags: if generate_mips {
+            D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32
+        } else {
+            0
+        },
     };
 
     let mut texture: Option<ID3D11Texture2D> = None;
@@ -471,46 +528,59 @@ fn capture_via_gdi_to_vram(
         .is_ok();
 
         let frame = if blt_ok {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_IMMUTABLE,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
+            let mip_levels = compute_mip_levels(width, height);
+            let texture = if mip_levels > 1 {
+                create_captured_texture(gpu, width, height, mip_levels).ok().map(|tex| {
+                    gpu.context.UpdateSubresource(
+                        &tex,
+                        0,
+                        None,
+                        bits as *const c_void,
+                        width * 4,
+                        0,
+                    );
+                    tex
+                })
+            } else {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_IMMUTABLE,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let init = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: bits as *const c_void,
+                    SysMemPitch: width * 4,
+                    SysMemSlicePitch: 0,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                let _ = gpu.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex));
+                tex
             };
-            let init = D3D11_SUBRESOURCE_DATA {
-                pSysMem: bits as *const c_void,
-                SysMemPitch: width * 4,
-                SysMemSlicePitch: 0,
-            };
-            let mut texture: Option<ID3D11Texture2D> = None;
-            if gpu
-                .device
-                .CreateTexture2D(&desc, Some(&init), Some(&mut texture))
-                .is_ok()
-            {
-                if let Some(tex) = texture {
-                    if let Ok(srv) = create_srv(gpu, &tex) {
-                        Some(CapturedFrame {
-                            hwnd,
-                            rect,
-                            width,
-                            height,
-                            texture: tex,
-                            srv,
-                            captured_at: Instant::now(),
-                        })
-                    } else {
-                        None
+
+            if let Some(tex) = texture {
+                if let Ok(srv) = create_srv(gpu, &tex) {
+                    if mip_levels > 1 {
+                        gpu.context.GenerateMips(&srv);
                     }
+                    Some(CapturedFrame {
+                        hwnd,
+                        rect,
+                        width,
+                        height,
+                        texture: tex,
+                        srv,
+                        captured_at: Instant::now(),
+                    })
                 } else {
                     None
                 }

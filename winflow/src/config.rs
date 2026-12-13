@@ -67,10 +67,10 @@ fn default_snapshot_ms() -> u64 {
     300
 }
 fn default_min_duration() -> u32 {
-    680
+    350
 }
 fn default_restore_duration() -> u32 {
-    650
+    350
 }
 fn default_close_duration() -> u32 {
     520

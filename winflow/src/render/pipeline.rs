@@ -15,7 +15,7 @@
 //! float4 extra;    // eased/fullness, reserved x3
 //! ```
 
-use crate::types::{EffectStyle, RenderItem, TransitionKind};
+use crate::types::{EffectStyle, RectPx, RenderItem, TransitionKind};
 use std::ffi::{c_void, CString};
 use std::mem::size_of;
 use windows::core::{PCSTR, Result};
@@ -254,6 +254,7 @@ impl RenderPipeline {
     ///
     /// Used by the dual-visual overlay loop to render `hold_items` to
     /// `overlay.hold_rtv()` and `anim_items` to `overlay.anim_rtv()`.
+    #[cfg(test)]
     pub fn render_to_rtv(
         &self,
         ctx: &ID3D11DeviceContext,
@@ -262,12 +263,52 @@ impl RenderPipeline {
         height: u32,
         items: &[RenderItem],
     ) {
-        self.render_items_to_rtv(ctx, rtv, width, height, items);
+        self.render_items_to_rtv_rect(ctx, rtv, width, height, width, height, items, None);
+    }
+
+    /// Clear `clear_rect` (or full RTV when `None`) and draw every active item, back to front.
+    pub fn render_to_rtv_rect(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        width: u32,
+        height: u32,
+        items: &[RenderItem],
+        clear_rect: Option<RectPx>,
+    ) {
+        self.render_items_to_rtv_rect(ctx, rtv, width, height, width, height, items, clear_rect);
+    }
+
+    /// Clear `clear_rect` (in RTV pixel coordinates) and draw `items` whose coordinates are in
+    /// `[0..logical_width, 0..logical_height]` into a `[target_width, target_height]` RTV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_rtv_rect_scaled(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        target_width: u32,
+        target_height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        items: &[RenderItem],
+        clear_rect: Option<RectPx>,
+    ) {
+        self.render_items_to_rtv_rect(
+            ctx,
+            rtv,
+            target_width,
+            target_height,
+            logical_width,
+            logical_height,
+            items,
+            clear_rect,
+        );
     }
 
     /// Draw `items` into an arbitrary render target (clearing it first).
     ///
     /// Split out so tests and dual-visual rendering can target any RTV cleanly.
+    #[cfg(test)]
     pub fn render_items_to_rtv(
         &self,
         ctx: &ID3D11DeviceContext,
@@ -276,30 +317,57 @@ impl RenderPipeline {
         height: u32,
         items: &[RenderItem],
     ) {
+        self.render_items_to_rtv_rect(ctx, rtv, width, height, width, height, items, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_items_to_rtv_rect(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        target_width: u32,
+        target_height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        items: &[RenderItem],
+        clear_rect: Option<RectPx>,
+    ) {
         unsafe {
             ctx.OMSetRenderTargets(
                 Some(&[Some(rtv.clone())]),
                 None::<&ID3D11DepthStencilView>,
             );
-            ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
+            crate::render::overlay::clear_rtv_dirty_rect(
+                ctx,
+                rtv,
+                target_width,
+                target_height,
+                clear_rect,
+            );
 
             let viewport = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: width as f32,
-                Height: height as f32,
+                Width: target_width as f32,
+                Height: target_height as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
             ctx.RSSetViewports(Some(&[viewport]));
 
-            ctx.OMSetBlendState(&self.blend, None, 0xFFFF_FFFF);
+            // Item 0 lands directly onto zeroed transparent black, so skipping
+            // hardware blend eliminates RTV read-modify-write traffic without
+            // changing any output pixel.
+            ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
             ctx.RSSetState(&self.raster);
 
-            let screen_w = width as f32;
-            let screen_h = height as f32;
+            let screen_w = logical_width as f32;
+            let screen_h = logical_height as f32;
 
             for (idx, item) in items.iter().enumerate() {
+                if idx == 1 {
+                    ctx.OMSetBlendState(&self.blend, None, 0xFFFF_FFFF);
+                }
                 // Each item gets its own pool slot, so two overlapping animations
                 // never share a dynamic cbuffer within one frame.
                 let cb = &self.constants_pool[idx % self.constants_pool.len()];

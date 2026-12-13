@@ -234,6 +234,18 @@ impl Animator {
     #[allow(dead_code)]
     pub fn update_config(&mut self, config: FlowStageConfig) {
         self.config = config;
+        self.recompute_active_layouts();
+    }
+
+    pub fn set_monitor(&mut self, monitor: MonitorInfo) {
+        if self.monitor == monitor {
+            return;
+        }
+        self.monitor = monitor;
+        self.recompute_active_layouts();
+    }
+
+    fn recompute_active_layouts(&mut self) {
         if let Some(at) = &mut self.alt_tab {
             at.base_layout = compute_alt_tab_layout(
                 &self.groups,
@@ -543,6 +555,17 @@ impl Animator {
         }
     }
 
+    /// Process a `PointerMove` with a single hit-test pass, returning `(over_interactive, state_changed)`.
+    /// Allows the main loop to update the cursor and skip redundant full-screen redraws when
+    /// moving the mouse across static regions while settled.
+    pub fn handle_pointer_move(&mut self, x: f32, y: f32, now: Instant) -> (bool, bool) {
+        match self.mode {
+            OverlayMode::Hidden => (false, false),
+            OverlayMode::AltTab { .. } => self.handle_alt_tab_pointer_move(x, y, now),
+            OverlayMode::MissionControl => self.handle_mission_pointer_move(x, y, now),
+        }
+    }
+
     pub fn tick(&mut self, dt_sec: f32, now: Instant) -> (RenderScene, AnimatorAction) {
         match self.mode {
             OverlayMode::Hidden => (RenderScene::default(), AnimatorAction::None),
@@ -605,19 +628,28 @@ impl Animator {
             return HitTarget::Backdrop;
         };
 
-        // Check cards highest z-index first.
-        let mut order: Vec<usize> = (0..mc.cards.len()).collect();
-        order.sort_by(|&a, &b| mc.cards[b].z_index.cmp(&mc.cards[a].z_index));
-
-        for idx in order {
-            let card = &mc.cards[idx];
+        // Single allocation-free scan selecting the highest z-index matching card
+        // (preserving first-index tie breaking of stable sort).
+        let mut best_card: Option<(i32, HitTarget)> = None;
+        for card in &mc.cards {
             if card.alpha.value > 0.05 && card.rect.current().contains(x, y) {
-                return HitTarget::MissionCard {
-                    group_index: card.group_index,
-                    window_index: card.window_index,
-                    hwnd: card.hwnd,
-                };
+                if best_card
+                    .as_ref()
+                    .is_none_or(|(best_z, _)| card.z_index > *best_z)
+                {
+                    best_card = Some((
+                        card.z_index,
+                        HitTarget::MissionCard {
+                            group_index: card.group_index,
+                            window_index: card.window_index,
+                            hwnd: card.hwnd,
+                        },
+                    ));
+                }
             }
+        }
+        if let Some((_, hit)) = best_card {
+            return hit;
         }
 
         let bounds_h = active_bounds(&self.monitor).height().max(1) as f32;
@@ -762,90 +794,7 @@ impl Animator {
                 AnimatorAction::None
             }
             InputEvent::PointerMove { x, y } => {
-                self.pointer_pos = Some(PointF::new(x, y));
-                if let Some(at) = &mut self.alt_tab {
-                    if !at.pointer_activated {
-                        match at.session_initial_pointer {
-                            None => {
-                                at.session_initial_pointer = Some(PointF::new(x, y));
-                                return AnimatorAction::None;
-                            }
-                            Some(origin) => {
-                                if (x - origin.x).hypot(y - origin.y)
-                                    <= ALT_TAB_POINTER_ACTIVATE_DIST_PX
-                                {
-                                    return AnimatorAction::None;
-                                }
-                                at.pointer_activated = true;
-                            }
-                        }
-                    }
-                }
-                let hit = self.hit_test_alt_tab(x, y);
-                let mut need_sync = false;
-                let hover_delay = Duration::from_millis(self.config.alt_tab.hover_expand_delay_ms);
-
-                if let Some(at) = &mut self.alt_tab {
-                    match hit {
-                        HitTarget::HudAppIcon { group_index, .. } => {
-                            at.hovered_icon_group = Some(group_index);
-                            at.hovered_preview_window = None;
-                            at.preview_keyboard_focused = false;
-                            at.preview_collapse_deadline = None;
-
-                            if at.hovered_preview_group.is_some() {
-                                if at.hovered_preview_group != Some(group_index) {
-                                    at.hovered_preview_group = Some(group_index);
-                                    need_sync = true;
-                                }
-                                at.pending_hover_group = None;
-                                at.hover_expand_deadline = None;
-                            } else if self.config.alt_tab.hover_expand_delay_ms == 0 {
-                                at.hovered_preview_group = Some(group_index);
-                                at.pending_hover_group = None;
-                                at.hover_expand_deadline = None;
-                                need_sync = true;
-                            } else if at.pending_hover_group != Some(group_index)
-                                || at.hover_expand_deadline.is_none()
-                            {
-                                at.pending_hover_group = Some(group_index);
-                                at.hover_expand_deadline = Some(now + hover_delay);
-                            }
-                        }
-                        HitTarget::PreviewCard {
-                            group_index,
-                            window_index,
-                            ..
-                        } => {
-                            at.hovered_preview_group = Some(group_index);
-                            at.hovered_preview_window = Some(window_index);
-                            at.hovered_icon_group = None;
-                            at.pending_hover_group = None;
-                            at.hover_expand_deadline = None;
-                            at.preview_collapse_deadline = None;
-                        }
-                        _ => {
-                            at.hovered_icon_group = None;
-                            at.hovered_preview_window = None;
-                            at.pending_hover_group = None;
-                            at.hover_expand_deadline = None;
-
-                            let inside_safe_corridor = is_inside_alt_tab_corridor(at, x, y);
-                            if inside_safe_corridor {
-                                at.preview_collapse_deadline = None;
-                            } else if at.hovered_preview_group.is_some()
-                                && at.preview_collapse_deadline.is_none()
-                            {
-                                at.preview_collapse_deadline =
-                                    Some(now + Duration::from_millis(ALT_TAB_COLLAPSE_GRACE_MS));
-                            }
-                        }
-                    }
-                }
-
-                if need_sync {
-                    self.sync_alt_tab_preview_targets(now);
-                }
+                let _ = self.handle_alt_tab_pointer_move(x, y, now);
                 AnimatorAction::None
             }
             InputEvent::PointerDown {
@@ -898,6 +847,122 @@ impl Animator {
             }
             _ => AnimatorAction::None,
         }
+    }
+
+    fn handle_alt_tab_pointer_move(&mut self, x: f32, y: f32, now: Instant) -> (bool, bool) {
+        if self.exiting || self.groups.is_empty() {
+            return (false, false);
+        }
+        self.pointer_pos = Some(PointF::new(x, y));
+        if let Some(at) = &mut self.alt_tab {
+            if !at.pointer_activated {
+                match at.session_initial_pointer {
+                    None => {
+                        at.session_initial_pointer = Some(PointF::new(x, y));
+                        let over = !matches!(self.hit_test_alt_tab(x, y), HitTarget::Backdrop);
+                        return (over, false);
+                    }
+                    Some(origin) => {
+                        if (x - origin.x).hypot(y - origin.y) <= ALT_TAB_POINTER_ACTIVATE_DIST_PX {
+                            let over = !matches!(self.hit_test_alt_tab(x, y), HitTarget::Backdrop);
+                            return (over, false);
+                        }
+                        at.pointer_activated = true;
+                    }
+                }
+            }
+        }
+        let hit = self.hit_test_alt_tab(x, y);
+        let over_interactive = !matches!(hit, HitTarget::Backdrop);
+        let mut need_sync = false;
+        let hover_delay = Duration::from_millis(self.config.alt_tab.hover_expand_delay_ms);
+
+        let before = self.alt_tab.as_ref().map(|at| {
+            (
+                at.hovered_icon_group,
+                at.hovered_preview_group,
+                at.hovered_preview_window,
+                at.preview_keyboard_focused,
+                at.pending_hover_group,
+                at.hover_expand_deadline.is_some(),
+                at.preview_collapse_deadline.is_some(),
+            )
+        });
+
+        if let Some(at) = &mut self.alt_tab {
+            match hit {
+                HitTarget::HudAppIcon { group_index, .. } => {
+                    at.hovered_icon_group = Some(group_index);
+                    at.hovered_preview_window = None;
+                    at.preview_keyboard_focused = false;
+                    at.preview_collapse_deadline = None;
+
+                    if at.hovered_preview_group.is_some() {
+                        if at.hovered_preview_group != Some(group_index) {
+                            at.hovered_preview_group = Some(group_index);
+                            need_sync = true;
+                        }
+                        at.pending_hover_group = None;
+                        at.hover_expand_deadline = None;
+                    } else if self.config.alt_tab.hover_expand_delay_ms == 0 {
+                        at.hovered_preview_group = Some(group_index);
+                        at.pending_hover_group = None;
+                        at.hover_expand_deadline = None;
+                        need_sync = true;
+                    } else if at.pending_hover_group != Some(group_index)
+                        || at.hover_expand_deadline.is_none()
+                    {
+                        at.pending_hover_group = Some(group_index);
+                        at.hover_expand_deadline = Some(now + hover_delay);
+                    }
+                }
+                HitTarget::PreviewCard {
+                    group_index,
+                    window_index,
+                    ..
+                } => {
+                    at.hovered_preview_group = Some(group_index);
+                    at.hovered_preview_window = Some(window_index);
+                    at.hovered_icon_group = None;
+                    at.pending_hover_group = None;
+                    at.hover_expand_deadline = None;
+                    at.preview_collapse_deadline = None;
+                }
+                _ => {
+                    at.hovered_icon_group = None;
+                    at.hovered_preview_window = None;
+                    at.pending_hover_group = None;
+                    at.hover_expand_deadline = None;
+
+                    let inside_safe_corridor = is_inside_alt_tab_corridor(at, x, y);
+                    if inside_safe_corridor {
+                        at.preview_collapse_deadline = None;
+                    } else if at.hovered_preview_group.is_some()
+                        && at.preview_collapse_deadline.is_none()
+                    {
+                        at.preview_collapse_deadline =
+                            Some(now + Duration::from_millis(ALT_TAB_COLLAPSE_GRACE_MS));
+                    }
+                }
+            }
+        }
+
+        if need_sync {
+            self.sync_alt_tab_preview_targets(now);
+        }
+
+        let after = self.alt_tab.as_ref().map(|at| {
+            (
+                at.hovered_icon_group,
+                at.hovered_preview_group,
+                at.hovered_preview_window,
+                at.preview_keyboard_focused,
+                at.pending_hover_group,
+                at.hover_expand_deadline.is_some(),
+                at.preview_collapse_deadline.is_some(),
+            )
+        });
+        (over_interactive, need_sync || before != after)
     }
 
     fn commit_alt_tab_immediately(&mut self) {
@@ -1240,8 +1305,8 @@ impl Animator {
             Vec::new()
         };
 
-        let timers_active =
-            at.hover_expand_deadline.is_some() || at.preview_collapse_deadline.is_some();
+        // Dwell/collapse deadlines are checked by the main loop's 16ms idle wakeups while visible;
+        // do not spin the 180Hz GPU loop redrawing identical static frames while waiting on a timer.
         let springs_active = !at.hud_scale.is_settled(0.002, 0.01)
             || !at.hud_alpha.is_settled(ALPHA_SETTLE_EPS, ALPHA_VEL_SETTLE_EPS)
             || !at.preview_alpha.is_settled(ALPHA_SETTLE_EPS, ALPHA_VEL_SETTLE_EPS)
@@ -1270,7 +1335,8 @@ impl Animator {
             hud_icons,
             window_cards,
             group_badges: Vec::new(),
-            is_animating: self.exiting || timers_active || springs_active,
+            is_animating: self.exiting || springs_active,
+            allow_half_res_motion: false,
             should_be_visible: true,
         };
 
@@ -1308,88 +1374,7 @@ impl Animator {
 
         match event {
             InputEvent::PointerMove { x, y } => {
-                self.pointer_pos = Some(PointF::new(x, y));
-                let hit = self.hit_test_mission(x, y);
-                let mut target_expand_group = None;
-
-                if let Some(mc) = &mut self.mission {
-                    match hit {
-                        HitTarget::MissionCard {
-                            group_index,
-                            window_index,
-                            ..
-                        } => {
-                            mc.hovered_card = Some((group_index, window_index));
-                            mc.hovered_badge = None;
-                            target_expand_group = Some(group_index);
-                        }
-                        HitTarget::MissionBadge { group_index, .. } => {
-                            mc.hovered_badge = Some(group_index);
-                            mc.hovered_card = None;
-                            target_expand_group = Some(group_index);
-                        }
-                        _ => {
-                            mc.hovered_card = None;
-                            mc.hovered_badge = None;
-                        }
-                    }
-
-                    if !mc.entry_z_locked {
-                        if let Some(gi) = target_expand_group {
-                            for card in &mut mc.cards {
-                                if card.group_index == gi && card.is_entry_foreground {
-                                    card.is_entry_foreground = false;
-                                    card.z_index = card.base_z_index;
-                                }
-                            }
-                        }
-                    }
-
-                    let target_stackable = target_expand_group
-                        .is_some_and(|gi| is_group_stackable(&self.groups, &self.config, gi));
-
-                    if let Some(exp_gi) = mc.expanded_group {
-                        let inside_expanded =
-                            is_point_in_expanded_mission_group(mc, &self.monitor, exp_gi, x, y);
-                        if inside_expanded || target_expand_group == Some(exp_gi) {
-                            mc.collapse_deadline = None;
-                        } else if mc.collapse_deadline.is_none() {
-                            mc.collapse_deadline =
-                                Some(now + Duration::from_millis(MC_COLLAPSE_GRACE_MS));
-                        }
-
-                        if let Some(gi) = target_expand_group {
-                            if gi != exp_gi && target_stackable {
-                                if mc.pending_expand_group != Some(gi) || mc.expand_deadline.is_none()
-                                {
-                                    mc.pending_expand_group = Some(gi);
-                                    mc.expand_deadline =
-                                        Some(now + Duration::from_millis(MC_EXPAND_DWELL_MS));
-                                }
-                            } else {
-                                mc.pending_expand_group = None;
-                                mc.expand_deadline = None;
-                            }
-                        } else {
-                            mc.pending_expand_group = None;
-                            mc.expand_deadline = None;
-                        }
-                    } else if let Some(gi) = target_expand_group {
-                        if target_stackable {
-                            if mc.pending_expand_group != Some(gi) || mc.expand_deadline.is_none() {
-                                mc.pending_expand_group = Some(gi);
-                                mc.expand_deadline =
-                                    Some(now + Duration::from_millis(MC_EXPAND_DWELL_MS));
-                            }
-                        } else {
-                            mc.pending_expand_group = None;
-                            mc.expand_deadline = None;
-                        }
-                    } else {
-                        mc.pending_expand_group = None;
-                        mc.expand_deadline = None;
-                    }
-                }
+                let _ = self.handle_mission_pointer_move(x, y, now);
                 AnimatorAction::None
             }
             InputEvent::MouseWheel { x, y, delta } => {
@@ -1493,6 +1478,119 @@ impl Animator {
             }
             _ => AnimatorAction::None,
         }
+    }
+
+    fn handle_mission_pointer_move(&mut self, x: f32, y: f32, now: Instant) -> (bool, bool) {
+        self.pointer_pos = Some(PointF::new(x, y));
+        if self.exiting {
+            let over = !matches!(self.hit_test_mission(x, y), HitTarget::Backdrop);
+            return (over, false);
+        }
+
+        let hit = self.hit_test_mission(x, y);
+        let over_interactive = !matches!(hit, HitTarget::Backdrop);
+        let mut target_expand_group = None;
+        let mut z_changed = false;
+
+        let before = self.mission.as_ref().map(|mc| {
+            (
+                mc.hovered_card,
+                mc.hovered_badge,
+                mc.expanded_group,
+                mc.pending_expand_group,
+                mc.expand_deadline.is_some(),
+                mc.collapse_deadline.is_some(),
+            )
+        });
+
+        if let Some(mc) = &mut self.mission {
+            match hit {
+                HitTarget::MissionCard {
+                    group_index,
+                    window_index,
+                    ..
+                } => {
+                    mc.hovered_card = Some((group_index, window_index));
+                    mc.hovered_badge = None;
+                    target_expand_group = Some(group_index);
+                }
+                HitTarget::MissionBadge { group_index, .. } => {
+                    mc.hovered_badge = Some(group_index);
+                    mc.hovered_card = None;
+                    target_expand_group = Some(group_index);
+                }
+                _ => {
+                    mc.hovered_card = None;
+                    mc.hovered_badge = None;
+                }
+            }
+
+            if !mc.entry_z_locked {
+                if let Some(gi) = target_expand_group {
+                    for card in &mut mc.cards {
+                        if card.group_index == gi && card.is_entry_foreground {
+                            card.is_entry_foreground = false;
+                            card.z_index = card.base_z_index;
+                            z_changed = true;
+                        }
+                    }
+                }
+            }
+
+            let target_stackable = target_expand_group
+                .is_some_and(|gi| is_group_stackable(&self.groups, &self.config, gi));
+
+            if let Some(exp_gi) = mc.expanded_group {
+                let inside_expanded =
+                    is_point_in_expanded_mission_group(mc, &self.monitor, exp_gi, x, y);
+                if inside_expanded || target_expand_group == Some(exp_gi) {
+                    mc.collapse_deadline = None;
+                } else if mc.collapse_deadline.is_none() {
+                    mc.collapse_deadline = Some(now + Duration::from_millis(MC_COLLAPSE_GRACE_MS));
+                }
+
+                if let Some(gi) = target_expand_group {
+                    if gi != exp_gi && target_stackable {
+                        if mc.pending_expand_group != Some(gi) || mc.expand_deadline.is_none() {
+                            mc.pending_expand_group = Some(gi);
+                            mc.expand_deadline =
+                                Some(now + Duration::from_millis(MC_EXPAND_DWELL_MS));
+                        }
+                    } else {
+                        mc.pending_expand_group = None;
+                        mc.expand_deadline = None;
+                    }
+                } else {
+                    mc.pending_expand_group = None;
+                    mc.expand_deadline = None;
+                }
+            } else if let Some(gi) = target_expand_group {
+                if target_stackable {
+                    if mc.pending_expand_group != Some(gi) || mc.expand_deadline.is_none() {
+                        mc.pending_expand_group = Some(gi);
+                        mc.expand_deadline = Some(now + Duration::from_millis(MC_EXPAND_DWELL_MS));
+                    }
+                } else {
+                    mc.pending_expand_group = None;
+                    mc.expand_deadline = None;
+                }
+            } else {
+                mc.pending_expand_group = None;
+                mc.expand_deadline = None;
+            }
+        }
+
+        let after = self.mission.as_ref().map(|mc| {
+            (
+                mc.hovered_card,
+                mc.hovered_badge,
+                mc.expanded_group,
+                mc.pending_expand_group,
+                mc.expand_deadline.is_some(),
+                mc.collapse_deadline.is_some(),
+            )
+        });
+        (over_interactive, z_changed || before != after)
     }
 
     fn is_group_stackable(&self, group_index: usize) -> bool {
@@ -1803,7 +1901,8 @@ impl Animator {
             })
             .collect();
 
-        let timers_active = mc.expand_deadline.is_some() || mc.collapse_deadline.is_some();
+        // Dwell/collapse timers are serviced by the main loop's 16ms visible-idle wakeup so
+        // stationary Mission Control never spins at 180Hz redrawing identical native-res frames.
         let springs_active = !self
             .backdrop_alpha
             .is_settled(ALPHA_SETTLE_EPS, ALPHA_VEL_SETTLE_EPS)
@@ -1820,6 +1919,24 @@ impl Animator {
                     || !c.title_alpha.is_settled(ALPHA_SETTLE_EPS, ALPHA_VEL_SETTLE_EPS)
             });
 
+        let enter_flight_active = !self.exiting
+            && (!self
+                .backdrop_alpha
+                .is_settled(ALPHA_SETTLE_EPS, ALPHA_VEL_SETTLE_EPS)
+                || mc
+                    .badges
+                    .iter()
+                    .any(|b| !b.alpha.is_settled(ALPHA_SETTLE_EPS, ALPHA_VEL_SETTLE_EPS))
+                || mc.cards.iter().any(|c| {
+                    !c.use_hover_spring
+                        && (!c.rect.is_settled()
+                            || !c.alpha.is_settled(ALPHA_SETTLE_EPS, ALPHA_VEL_SETTLE_EPS)
+                            || !c.dim.is_settled(ALPHA_SETTLE_EPS, ALPHA_VEL_SETTLE_EPS)
+                            || !c.elevation.is_settled(ALPHA_SETTLE_EPS, ALPHA_VEL_SETTLE_EPS))
+                }));
+        let exit_flight_active = self.exiting && mc.handoff_progress <= 0.0;
+        let allow_half_res_motion = enter_flight_active || exit_flight_active;
+
         let scene = RenderScene {
             mode: self.mode,
             overlay_opacity: handoff_alpha,
@@ -1835,7 +1952,8 @@ impl Animator {
             hud_icons: Vec::new(),
             window_cards,
             group_badges,
-            is_animating: self.exiting || timers_active || springs_active,
+            is_animating: self.exiting || springs_active,
+            allow_half_res_motion,
             should_be_visible: true,
         };
 
@@ -3860,5 +3978,139 @@ mod tests {
             blur_460 > blur_300 + 0.05 && blur_800 > blur_460 + 0.05,
             "higher spring_stiffness must accelerate Mission Control backdrop blur over 60ms: 300={blur_300:.3}, 460={blur_460:.3}, 800={blur_800:.3}"
         );
+    }
+
+    #[test]
+    fn mission_pointer_move_reports_no_change_on_static_regions() {
+        let m = test_monitor();
+        let cfg = FlowStageConfig::default();
+        let mut anim = Animator::new(m, cfg);
+        let mut t = Instant::now();
+        anim.open_mission_control(vec![make_group(100, "Editor", 1), make_group(200, "Browser", 1)], t);
+        let mut scene = anim.tick(0.0, t).0;
+        for _ in 0..180 {
+            t += Duration::from_millis(6);
+            scene = anim.tick(0.006, t).0;
+            if !scene.is_animating {
+                break;
+            }
+        }
+        assert!(!scene.is_animating, "expected Mission Control to settle");
+
+        // Moving across empty backdrop corner twice: neither hover nor cursor changes.
+        let (over1, changed1) = anim.handle_pointer_move(2.0, 2.0, t);
+        assert!(!over1);
+        assert!(!changed1);
+        let (over2, changed2) = anim.handle_pointer_move(4.0, 4.0, t);
+        assert!(!over2);
+        assert!(!changed2);
+
+        // Moving onto first card triggers hover state change once; moving inside the same card does not.
+        let card0 = &scene.window_cards[0];
+        let c = card0.rect.center();
+        let (over_card, changed_enter) = anim.handle_pointer_move(c.x, c.y, t);
+        assert!(over_card);
+        assert!(changed_enter);
+        let (over_card2, changed_inside) = anim.handle_pointer_move(c.x + 2.0, c.y + 2.0, t);
+        assert!(over_card2);
+        assert!(!changed_inside);
+    }
+
+    #[test]
+    fn mission_hover_and_stack_expand_never_enable_half_res_motion() {
+        let m = test_monitor();
+        let cfg = FlowStageConfig::default();
+        let mut anim = Animator::new(m, cfg);
+        let mut t = Instant::now();
+        anim.open_mission_control(
+            vec![make_group(100, "Editor", 3), make_group(200, "Browser", 1)],
+            t,
+        );
+
+        // During Enter flight, half-res motion is enabled.
+        t += Duration::from_millis(16);
+        let enter_scene = anim.tick(0.016, t).0;
+        assert!(enter_scene.is_animating);
+        assert!(enter_scene.allow_half_res_motion);
+
+        // Settle Mission Control.
+        let mut scene = enter_scene;
+        for _ in 0..240 {
+            t += Duration::from_millis(6);
+            scene = anim.tick(0.006, t).0;
+            if !scene.is_animating {
+                break;
+            }
+        }
+        assert!(!scene.is_animating);
+        assert!(!scene.allow_half_res_motion);
+
+        // Hover over the stacked group card: highlight/title springs and expand dwell timer
+        // activate `is_animating`, but `allow_half_res_motion` MUST remain false so windows stay sharp.
+        let stack_card = scene
+            .window_cards
+            .iter()
+            .find(|c| c.group_index == 0)
+            .unwrap()
+            .rect
+            .center();
+        let (_, changed) = anim.handle_pointer_move(stack_card.x, stack_card.y, t);
+        assert!(changed);
+        t += Duration::from_millis(16);
+        let hover_scene = anim.tick(0.016, t).0;
+        assert!(hover_scene.is_animating);
+        assert!(
+            !hover_scene.allow_half_res_motion,
+            "hover highlight/title fade must stay native resolution"
+        );
+
+        // Wait past expand dwell so the stack expands using hover springs: still native resolution.
+        t += Duration::from_millis(300);
+        let expand_scene = anim.tick(0.016, t).0;
+        assert!(expand_scene.is_animating);
+        assert!(
+            !expand_scene.allow_half_res_motion,
+            "stack hover expand must stay native resolution"
+        );
+
+        // Clicking a non-stacked card starts full-screen Exit flight -> half-res motion activates
+        // while flying back, then turns false as soon as handoff dissolve begins.
+        let single_card = expand_scene
+            .window_cards
+            .iter()
+            .find(|c| c.group_index == 1)
+            .unwrap()
+            .rect
+            .center();
+        let action = anim.handle_input(
+            InputEvent::PointerDown {
+                x: single_card.x,
+                y: single_card.y,
+                button: MouseButton::Left,
+            },
+            t,
+        );
+        assert!(matches!(action, AnimatorAction::ActivateWindow(_)));
+        t += Duration::from_millis(16);
+        let exit_flight = anim.tick(0.016, t).0;
+        assert!(exit_flight.allow_half_res_motion);
+
+        let mut saw_dissolve_native = false;
+        for _ in 0..240 {
+            t += Duration::from_millis(6);
+            let s = anim.tick(0.006, t).0;
+            if !s.should_be_visible {
+                break;
+            }
+            if s.overlay_opacity < 0.999 {
+                assert!(
+                    !s.allow_half_res_motion,
+                    "exit dissolve must snap back to native resolution"
+                );
+                saw_dissolve_native = true;
+                break;
+            }
+        }
+        assert!(saw_dissolve_native);
     }
 }

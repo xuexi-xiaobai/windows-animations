@@ -16,14 +16,15 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, LoadIconW, LoadImageW, PeekMessageW, PostMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
-    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE,
-    SM_CXSMICON, SM_CYSMICON, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_LBUTTONDBLCLK, WM_NCCREATE,
-    WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetSystemMetrics, GetWindowLongPtrW, LoadIconW, LoadImageW, PeekMessageW, PostMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, MSGFLT_ALLOW, PM_REMOVE, SM_CXSMICON, SM_CYSMICON, TPM_RIGHTBUTTON, WM_APP,
+    WM_COMMAND, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 const WM_TRAYICON: u32 = WM_APP + 1;
@@ -121,7 +122,17 @@ impl TrayIcon {
                 hinstance,
                 Some(state_ptr as *const c_void),
             ) {
-                Ok(h) => h,
+                Ok(h) => {
+                    if taskbar_created_msg != 0 {
+                        let _ = ChangeWindowMessageFilterEx(
+                            h,
+                            taskbar_created_msg,
+                            MSGFLT_ALLOW,
+                            None,
+                        );
+                    }
+                    h
+                },
                 Err(e) => {
                     drop(Box::from_raw(state_ptr));
                     if owns_icon {
@@ -672,6 +683,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     let tip = tray_tooltip(state.paused, state.is_admin);
                     let nid = build_notify_icon_data(hwnd, state.icon, tip);
                     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                    let _ = state.tx.try_send(TrayCommand::WorkAreaMaybeChanged);
                     return LRESULT(0);
                 }
             }

@@ -87,6 +87,8 @@ pub struct TrackedWindowInfo {
 /// Commands sent from the Win32 UI / WinEvent hook thread to the dedicated GPU thread.
 #[derive(Debug)]
 pub enum AppCommand {
+    /// Pre-warm GPU overlay buffers on MouseDown so a cold-wake PreHold at MouseUp has zero flash.
+    PreWarmOverlay,
     /// Pre-commit a pixel-identical static overlay frame BEFORE the minimize click
     /// is delivered to the target app, completely eliminating the 1-2 frame blank flash.
     PreHoldFrame {

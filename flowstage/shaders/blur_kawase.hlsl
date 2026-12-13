@@ -41,13 +41,24 @@ float4 gaussianBlur1D(float2 uv, float2 step_uv, float sigma_in) {
     float3 sum = src_tex.Sample(linear_clamp, uv).rgb;
     float w_sum = 1.0;
     [loop]
-    for (int k = 1; k <= radius; ++k) {
-        float fk = (float)k;
-        float w = exp(-(fk * fk) * inv_2sigma2);
-        float2 d = step_uv * fk;
-        sum += (src_tex.Sample(linear_clamp, uv + d).rgb
-              + src_tex.Sample(linear_clamp, uv - d).rgb) * w;
-        w_sum += 2.0 * w;
+    for (int k = 1; k <= radius; k += 2) {
+        float fk1 = (float)k;
+        float w1 = exp(-(fk1 * fk1) * inv_2sigma2);
+        if (k + 1 <= radius) {
+            float fk2 = fk1 + 1.0;
+            float w2 = exp(-(fk2 * fk2) * inv_2sigma2);
+            float w = w1 + w2;
+            float off = (fk1 * w1 + fk2 * w2) / max(w, 1e-6);
+            float2 d = step_uv * off;
+            sum += (src_tex.Sample(linear_clamp, uv + d).rgb
+                  + src_tex.Sample(linear_clamp, uv - d).rgb) * w;
+            w_sum += 2.0 * w;
+        } else {
+            float2 d = step_uv * fk1;
+            sum += (src_tex.Sample(linear_clamp, uv + d).rgb
+                  + src_tex.Sample(linear_clamp, uv - d).rgb) * w1;
+            w_sum += 2.0 * w1;
+        }
     }
     return float4(sum / max(w_sum, 1e-5), 1.0);
 }
@@ -87,10 +98,14 @@ float3 sampleBicubicBSpline(Texture2D<float4> tex, float2 uv, float2 inv_size) {
 }
 
 float3 sampleBackdropLevel(Texture2D<float4> tex, float2 uv, float2 inv_size) {
-    if (inv_size.x > 1e-6 && inv_size.y > 1e-6) {
-        return sampleBicubicBSpline(tex, uv, inv_size);
-    }
+    // All pyramid tiers (Half sigma=1.6, Quarter sigma=2.4, Eighth sigma=4.08) are already
+    // smooth separable-Gaussian filtered with negligible high-frequency energy, so 1-tap
+    // hardware bilinear avoids 4x-5x full-screen texture bandwidth on Intel UHD at 180Hz.
     return tex.Sample(linear_clamp, uv).rgb;
+}
+
+float4 PSBlit(VSOut i) : SV_Target {
+    return src_tex.Sample(linear_clamp, i.uv);
 }
 
 float4 PSBackdrop(VSOut i) : SV_Target {

@@ -25,18 +25,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::w;
-use windows::Win32::Foundation::{BOOL, COLORREF, HANDLE, HWND, LPARAM};
+use windows::core::{w, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, COLORREF, HANDLE, HWND, LPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetWindowRgn, RedrawWindow, SetWindowRgn, COMPLEXREGION, HGDIOBJ,
     HRGN, NULLREGION, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, SIMPLEREGION,
 };
+use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Threading::{
+    GetPriorityClass, OpenProcess, QueryFullProcessImageNameW, SetPriorityClass,
+    BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetLayeredWindowAttributes, GetPropW, GetWindowLongPtrW, IsIconic, IsWindow,
-    IsWindowVisible, RemovePropW, SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW,
-    SetWindowPos, GWL_EXSTYLE, GWL_STYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
+    EnumWindows, GetLayeredWindowAttributes, GetPropW, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, RemovePropW,
+    SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
 };
 
 const PROP_CONCEALED: windows::core::PCWSTR = w!("WinFlowConcealed");
@@ -86,12 +92,304 @@ struct ConcealedEntry {
     seen_unminimized_at: Option<Instant>,
     restore_started_at: Option<Instant>,
     last_reassert_at: Option<Instant>,
+    cached_tree: Option<(String, u32, Vec<u32>)>,
 }
 
 static CONCEALED: Mutex<Option<HashMap<isize, ConcealedEntry>>> = Mutex::new(None);
 /// Tracks HWNDs that recently started restoring so a racing background conceal worker
 /// never conceals a window that was just interrupted back to visible.
 static RESTORE_GENERATION: Mutex<Option<HashMap<isize, u64>>> = Mutex::new(None);
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn D3DKMTGetProcessSchedulingPriorityClass(h_process: HANDLE, priority: *mut u32) -> i32;
+    fn D3DKMTSetProcessSchedulingPriorityClass(h_process: HANDLE, priority: u32) -> i32;
+}
+
+const D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE: u32 = 0;
+
+/// Saved original CPU & WDDM GPU scheduling priority classes for one throttled PID,
+/// reference-counted across concurrent restores of windows sharing the same process tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThrottledPidState {
+    ref_count: usize,
+    prev_cpu_class: u32,
+    prev_gpu_class: Option<u32>,
+}
+
+#[derive(Default)]
+struct RestoreThrottleTable {
+    by_hwnd: HashMap<isize, Vec<u32>>,
+    by_pid: HashMap<u32, ThrottledPidState>,
+    gen_by_hwnd: HashMap<isize, u64>,
+}
+
+impl RestoreThrottleTable {
+    fn bump_gen(&mut self, hwnd_raw: isize) -> u64 {
+        let entry = self.gen_by_hwnd.entry(hwnd_raw).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn acquire_lease(
+        &mut self,
+        hwnd_raw: isize,
+        pids: &[u32],
+        mut apply_fn: impl FnMut(u32) -> Option<(u32, Option<u32>)>,
+    ) {
+        if self.by_hwnd.contains_key(&hwnd_raw) || pids.is_empty() {
+            return;
+        }
+        let mut leased = Vec::with_capacity(pids.len());
+        for &pid in pids {
+            if let Some(state) = self.by_pid.get_mut(&pid) {
+                state.ref_count += 1;
+                leased.push(pid);
+            } else if let Some((prev_cpu_class, prev_gpu_class)) = apply_fn(pid) {
+                self.by_pid.insert(
+                    pid,
+                    ThrottledPidState {
+                        ref_count: 1,
+                        prev_cpu_class,
+                        prev_gpu_class,
+                    },
+                );
+                leased.push(pid);
+            }
+        }
+        if !leased.is_empty() {
+            self.by_hwnd.insert(hwnd_raw, leased);
+        }
+    }
+
+    fn release_lease(&mut self, hwnd_raw: isize) -> Vec<(u32, u32, Option<u32>)> {
+        let Some(pids) = self.by_hwnd.remove(&hwnd_raw) else {
+            return Vec::new();
+        };
+        let mut to_restore = Vec::new();
+        for pid in pids {
+            let remove = if let Some(state) = self.by_pid.get_mut(&pid) {
+                state.ref_count = state.ref_count.saturating_sub(1);
+                state.ref_count == 0
+            } else {
+                false
+            };
+            if remove {
+                if let Some(state) = self.by_pid.remove(&pid) {
+                    to_restore.push((pid, state.prev_cpu_class, state.prev_gpu_class));
+                }
+            }
+        }
+        to_restore
+    }
+
+    fn drain_all(&mut self) -> Vec<(u32, u32, Option<u32>)> {
+        self.by_hwnd.clear();
+        self.by_pid
+            .drain()
+            .map(|(pid, st)| (pid, st.prev_cpu_class, st.prev_gpu_class))
+            .collect()
+    }
+}
+
+static RESTORE_THROTTLE: Mutex<Option<RestoreThrottleTable>> = Mutex::new(None);
+
+fn with_throttle_table<R>(f: impl FnOnce(&mut RestoreThrottleTable) -> R) -> R {
+    let mut guard = RESTORE_THROTTLE.lock().unwrap_or_else(|e| e.into_inner());
+    let table = guard.get_or_insert_with(RestoreThrottleTable::default);
+    f(table)
+}
+
+fn is_protected_shell_or_self_exe(exe_path_lower: &str) -> bool {
+    let base = exe_path_lower
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_path_lower);
+    matches!(
+        base,
+        "explorer.exe"
+            | "dwm.exe"
+            | "csrss.exe"
+            | "winflow.exe"
+            | "flowstage.exe"
+            | "e2e_audit.exe"
+            | "sihost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+    )
+}
+
+fn query_process_image_path_lower(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if ok && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase())
+        } else {
+            None
+        }
+    }
+}
+
+fn snapshot_same_exe_tree(hwnd_raw: isize) -> Option<(String, u32, Vec<u32>)> {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let mut target_pid = 0u32;
+    unsafe {
+        if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+    }
+    let own_pid = std::process::id();
+    if target_pid == 0 || target_pid == own_pid {
+        return None;
+    }
+    let target_exe = query_process_image_path_lower(target_pid)?;
+    if is_protected_shell_or_self_exe(&target_exe) {
+        return None;
+    }
+
+    let mut matched_pids = vec![target_pid];
+    let mut all_pids = vec![0u32; 2048];
+    let mut bytes_returned = 0u32;
+    let enumerated = unsafe {
+        EnumProcesses(
+            all_pids.as_mut_ptr(),
+            (all_pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_returned,
+        )
+        .is_ok()
+    };
+    if enumerated {
+        let count = (bytes_returned as usize / std::mem::size_of::<u32>()).min(all_pids.len());
+        for &pid in &all_pids[..count] {
+            if pid == 0 || pid == target_pid || pid == own_pid {
+                continue;
+            }
+            if query_process_image_path_lower(pid).as_deref() == Some(target_exe.as_str()) {
+                matched_pids.push(pid);
+            }
+        }
+    }
+    Some((target_exe, target_pid, matched_pids))
+}
+
+/// Temporarily yield CPU & WDDM GPU scheduling priority for a restoring concealed
+/// window's same-executable process tree (e.g. Chromium/Electron `--type=gpu-process`
+/// and `--type=renderer`) during the 350ms Restore animation so shared hybrid Intel UHD
+/// graphics stays smooth while the real window is invisible behind WinFlow's overlay.
+///
+/// Uses the pre-enumerated PID list captured in `conceal_for_restore` (verifying each PID's
+/// executable path to guard against PID reuse) so `begin_restore_reveal` completes in <0.1ms
+/// synchronously before Chromium's `SW_RESTORE` GPU burst begins.
+fn throttle_restore_process_tree_sync(
+    hwnd_raw: isize,
+    cached_tree: Option<(String, u32, Vec<u32>)>,
+) {
+    let Some((target_exe, target_pid, candidate_pids)) =
+        cached_tree.or_else(|| snapshot_same_exe_tree(hwnd_raw))
+    else {
+        return;
+    };
+    if is_protected_shell_or_self_exe(&target_exe) {
+        return;
+    }
+    let own_pid = std::process::id();
+    let verified_pids: Vec<u32> = candidate_pids
+        .into_iter()
+        .filter(|&pid| {
+            pid != 0
+                && pid != own_pid
+                && query_process_image_path_lower(pid).as_deref() == Some(target_exe.as_str())
+        })
+        .collect();
+    if verified_pids.is_empty() {
+        return;
+    }
+
+    with_throttle_table(|table| {
+        table.bump_gen(hwnd_raw);
+        table.acquire_lease(hwnd_raw, &verified_pids, |pid| unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+                false,
+                pid,
+            )
+            .ok()?;
+            let prev_cpu = GetPriorityClass(handle);
+            let mut prev_gpu_val = 0u32;
+            let prev_gpu = if D3DKMTGetProcessSchedulingPriorityClass(handle, &mut prev_gpu_val) == 0
+            {
+                Some(prev_gpu_val)
+            } else {
+                None
+            };
+            let desired_cpu = if pid == target_pid {
+                BELOW_NORMAL_PRIORITY_CLASS
+            } else {
+                IDLE_PRIORITY_CLASS
+            };
+            if prev_cpu != 0 && prev_cpu != IDLE_PRIORITY_CLASS.0 {
+                let _ = SetPriorityClass(handle, desired_cpu);
+            }
+            if prev_gpu.is_some() {
+                let _ = D3DKMTSetProcessSchedulingPriorityClass(
+                    handle,
+                    D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE,
+                );
+            }
+            let _ = CloseHandle(handle);
+            if prev_cpu != 0 || prev_gpu.is_some() {
+                Some((prev_cpu, prev_gpu))
+            } else {
+                None
+            }
+        });
+    });
+}
+
+fn apply_restored_priorities(entries: Vec<(u32, u32, Option<u32>)>) {
+    for (pid, prev_cpu, prev_gpu) in entries {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_SET_INFORMATION, false, pid) {
+                if prev_cpu != 0 {
+                    let _ = SetPriorityClass(handle, PROCESS_CREATION_FLAGS(prev_cpu));
+                }
+                if let Some(gpu_class) = prev_gpu {
+                    let _ = D3DKMTSetProcessSchedulingPriorityClass(handle, gpu_class);
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// Immediately restore any temporarily lowered CPU/GPU scheduling priorities held
+/// for `hwnd_raw` during its concealed Restore animation. Safe and idempotent.
+pub fn restore_process_tree_priority(hwnd_raw: isize) {
+    let entries = with_throttle_table(|table| {
+        table.bump_gen(hwnd_raw);
+        table.release_lease(hwnd_raw)
+    });
+    apply_restored_priorities(entries);
+}
+
+fn restore_all_process_tree_priorities() {
+    let entries = with_throttle_table(RestoreThrottleTable::drain_all);
+    apply_restored_priorities(entries);
+}
 
 /// RAII guard that signals reveal completion when a `RevealJob` finishes or drops.
 struct RevealDoneGuard(Arc<AtomicBool>);
@@ -107,6 +405,7 @@ enum RevealJob {
     /// Un-cloak a window WinFlow had concealed.
     Restore {
         hwnd_raw: isize,
+        expected_gen: u64,
         had_layered: bool,
         saved_region: Option<SavedRgn>,
         region_cleared: bool,
@@ -117,6 +416,7 @@ enum RevealJob {
     /// Heal a window stranded at alpha 0 / empty region that is not in our tracking map.
     HealStranded {
         hwnd_raw: isize,
+        expected_gen: u64,
         done: Option<RevealDoneGuard>,
     },
     /// Drain barrier used by `reveal_all` before process shutdown.
@@ -150,26 +450,35 @@ fn reveal_sender() -> &'static Sender<RevealJob> {
                     match job {
                         RevealJob::Restore {
                             hwnd_raw,
+                            expected_gen,
                             had_layered,
                             saved_region,
                             region_cleared,
                             done,
                         } => {
-                            restore_hwnd_visibility(
-                                hwnd_raw,
-                                had_layered,
-                                saved_region,
-                                region_cleared,
-                                RevealMode::Async,
-                            );
+                            if should_run_reveal_job(hwnd_raw, expected_gen) {
+                                restore_hwnd_visibility(
+                                    hwnd_raw,
+                                    had_layered,
+                                    saved_region,
+                                    region_cleared,
+                                    RevealMode::Async,
+                                );
+                            }
                             drop(done);
                         }
                         RevealJob::ReassertCloak {
                             hwnd_raw,
                             expected_gen,
                         } => reassert_cloak_while_restoring(hwnd_raw, expected_gen),
-                        RevealJob::HealStranded { hwnd_raw, done } => {
-                            let _ = heal_stranded_window_with(hwnd_raw, RevealMode::Async);
+                        RevealJob::HealStranded {
+                            hwnd_raw,
+                            expected_gen,
+                            done,
+                        } => {
+                            if should_run_reveal_job(hwnd_raw, expected_gen) {
+                                let _ = heal_stranded_window_with(hwnd_raw, RevealMode::Async);
+                            }
                             drop(done);
                         }
                         RevealJob::Flush(ack) => {
@@ -213,13 +522,25 @@ pub fn snapshot_generation(hwnd_raw: isize) -> u64 {
     current_gen(hwnd_raw)
 }
 
-/// Bump the generation for `hwnd_raw` when a Restore/Close starts so any older deferred
-/// conceal task aborts without touching the window.
-pub fn bump_generation(hwnd_raw: isize) {
+/// Bump the generation for `hwnd_raw` and return the new generation value.
+fn bump_generation_and_get(hwnd_raw: isize) -> u64 {
     let mut guard = RESTORE_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     let entry = map.entry(hwnd_raw).or_insert(0);
     *entry = entry.wrapping_add(1);
+    *entry
+}
+
+/// Bump the generation for `hwnd_raw` when a Restore/Close starts so any older deferred
+/// conceal task aborts without touching the window.
+pub fn bump_generation(hwnd_raw: isize) {
+    let _ = bump_generation_and_get(hwnd_raw);
+}
+
+/// Return `true` only when a queued async reveal job is still current (neither superseded
+/// by a newer generation nor raced by an immediate re-minimize/re-conceal).
+fn should_run_reveal_job(hwnd_raw: isize, expected_gen: u64) -> bool {
+    current_gen(hwnd_raw) == expected_gen && !is_concealed(hwnd_raw)
 }
 
 fn reset_entry_for_reconceal(entry: &mut ConcealedEntry, now: Instant) {
@@ -364,6 +685,7 @@ unsafe fn apply_alpha_zero_with_props(
 /// will not flash beneath our GPU animation. Aborts immediately if `expected_gen` is stale
 /// or the window is no longer minimized (`!IsIconic`).
 pub fn conceal_for_restore(hwnd_raw: isize, expected_gen: u64) -> bool {
+    restore_process_tree_priority(hwnd_raw);
     if current_gen(hwnd_raw) != expected_gen {
         return false;
     }
@@ -491,6 +813,8 @@ pub fn conceal_for_restore(hwnd_raw: isize, expected_gen: u64) -> bool {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let had_layered = (ex_style & (WS_EX_LAYERED.0 as isize)) != 0;
 
+        // Empty HRGN alone leaves a full-size DWM backdrop on maximized
+        // DirectComposition windows. Preserve the alpha guard as well.
         match apply_alpha_zero_with_props(hwnd, hwnd_raw, expected_gen, had_layered, true) {
             Some(true) => {}
             Some(false) | None => return false,
@@ -498,6 +822,7 @@ pub fn conceal_for_restore(hwnd_raw: isize, expected_gen: u64) -> bool {
 
         let mut saved_region: Option<SavedRgn> = None;
         let region_cleared = apply_empty_region(hwnd, &mut saved_region);
+        let cached_tree = snapshot_same_exe_tree(hwnd_raw);
 
         let inserted = with_map(|m| {
             if current_gen(hwnd_raw) == expected_gen && IsIconic(hwnd).as_bool() {
@@ -506,6 +831,9 @@ pub fn conceal_for_restore(hwnd_raw: isize, expected_gen: u64) -> bool {
                     existing.region_cleared = existing.region_cleared || region_cleared;
                     if existing.saved_region.is_none() {
                         existing.saved_region = saved_region.take();
+                    }
+                    if cached_tree.is_some() {
+                        existing.cached_tree = cached_tree;
                     }
                 } else {
                     m.insert(
@@ -518,6 +846,7 @@ pub fn conceal_for_restore(hwnd_raw: isize, expected_gen: u64) -> bool {
                             seen_unminimized_at: None,
                             restore_started_at: None,
                             last_reassert_at: None,
+                            cached_tree,
                         },
                     );
                 }
@@ -566,16 +895,22 @@ pub fn mark_seen_non_iconic(hwnd_raw: isize) {
 /// Returns `true` only if this window was actually concealed by WinFlow.
 pub fn begin_restore_reveal(hwnd_raw: isize) -> bool {
     bump_generation(hwnd_raw);
-    with_map(|m| {
+    let claimed_tree = with_map(|m| {
         if let Some(entry) = m.get_mut(&hwnd_raw) {
             entry.restore_started_at = Some(Instant::now());
             entry.seen_unminimized_at = None;
             entry.last_reassert_at = None;
-            true
+            Some(entry.cached_tree.clone())
         } else {
-            false
+            None
         }
-    })
+    });
+    if let Some(cached_tree) = claimed_tree {
+        throttle_restore_process_tree_sync(hwnd_raw, cached_tree);
+        true
+    } else {
+        false
+    }
 }
 
 /// Immediately restore full visibility (`alpha = 255`), original `WS_EX_LAYERED` style,
@@ -583,6 +918,7 @@ pub fn begin_restore_reveal(hwnd_raw: isize) -> bool {
 /// never stay blank.
 #[allow(dead_code)]
 pub fn reveal_window(hwnd_raw: isize) {
+    restore_process_tree_priority(hwnd_raw);
     bump_generation(hwnd_raw);
     let entry = with_map(|m| m.remove(&hwnd_raw));
     match entry {
@@ -604,6 +940,7 @@ pub fn reveal_window(hwnd_raw: isize) {
 /// falling back to `RevealMode::Async` on the calling thread if the channel fails.
 fn dispatch_restore_async(
     hwnd_raw: isize,
+    expected_gen: u64,
     had_layered: bool,
     saved_region: Option<SavedRgn>,
     region_cleared: bool,
@@ -611,6 +948,7 @@ fn dispatch_restore_async(
 ) {
     let job = RevealJob::Restore {
         hwnd_raw,
+        expected_gen,
         had_layered,
         saved_region,
         region_cleared,
@@ -619,6 +957,7 @@ fn dispatch_restore_async(
     if let Err(err) = reveal_sender().send(job) {
         if let RevealJob::Restore {
             hwnd_raw,
+            expected_gen,
             had_layered,
             saved_region,
             region_cleared,
@@ -627,13 +966,15 @@ fn dispatch_restore_async(
         {
             // Worker unavailable (spawn failure / shutdown): the async mode
             // still avoids RDW_UPDATENOW, so this cannot stall on a repaint.
-            restore_hwnd_visibility(
-                hwnd_raw,
-                had_layered,
-                saved_region,
-                region_cleared,
-                RevealMode::Async,
-            );
+            if should_run_reveal_job(hwnd_raw, expected_gen) {
+                restore_hwnd_visibility(
+                    hwnd_raw,
+                    had_layered,
+                    saved_region,
+                    region_cleared,
+                    RevealMode::Async,
+                );
+            }
             drop(done);
         }
     }
@@ -642,13 +983,15 @@ fn dispatch_restore_async(
 /// Non-blocking variant of [`reveal_window`] for the GPU frame loop that returns
 /// an `Arc<AtomicBool>` flipped to `true` once the cross-process Win32 reveal job finishes.
 pub fn reveal_window_async_with_signal(hwnd_raw: isize) -> Arc<AtomicBool> {
+    restore_process_tree_priority(hwnd_raw);
     let done = Arc::new(AtomicBool::new(false));
     let guard = RevealDoneGuard(Arc::clone(&done));
-    bump_generation(hwnd_raw);
+    let expected_gen = bump_generation_and_get(hwnd_raw);
     let entry = with_map(|m| m.remove(&hwnd_raw));
     match entry {
         Some(e) => dispatch_restore_async(
             hwnd_raw,
+            expected_gen,
             e.had_layered,
             e.saved_region,
             e.region_cleared,
@@ -659,6 +1002,7 @@ pub fn reveal_window_async_with_signal(hwnd_raw: isize) -> Arc<AtomicBool> {
             // stuck at alpha 0, and do that check on the worker as well.
             let job = RevealJob::HealStranded {
                 hwnd_raw,
+                expected_gen,
                 done: Some(guard),
             };
             if let Err(err) = reveal_sender().send(job) {
@@ -666,7 +1010,9 @@ pub fn reveal_window_async_with_signal(hwnd_raw: isize) -> Arc<AtomicBool> {
                     RevealJob::HealStranded { done, .. } => done,
                     _ => None,
                 };
-                let _ = heal_stranded_window_with(hwnd_raw, RevealMode::Async);
+                if should_run_reveal_job(hwnd_raw, expected_gen) {
+                    let _ = heal_stranded_window_with(hwnd_raw, RevealMode::Async);
+                }
             }
         }
     }
@@ -703,7 +1049,7 @@ fn should_reassert_with_guard(
     })
 }
 
-fn is_actively_restoring(hwnd_raw: isize) -> bool {
+pub(crate) fn is_actively_restoring(hwnd_raw: isize) -> bool {
     with_map(|m| {
         m.get(&hwnd_raw)
             .is_some_and(|e| e.restore_started_at.is_some())
@@ -965,8 +1311,16 @@ pub fn sweep_stale_restores(max_restore_age: Duration) {
     });
 
     for (hwnd_raw, had_layered, saved_region, region_cleared) in to_reveal {
-        bump_generation(hwnd_raw);
-        dispatch_restore_async(hwnd_raw, had_layered, saved_region, region_cleared, None);
+        restore_process_tree_priority(hwnd_raw);
+        let expected_gen = bump_generation_and_get(hwnd_raw);
+        dispatch_restore_async(
+            hwnd_raw,
+            expected_gen,
+            had_layered,
+            saved_region,
+            region_cleared,
+            None,
+        );
     }
 
     for (hwnd_raw, expected_gen) in to_reassert {
@@ -979,6 +1333,7 @@ pub fn sweep_stale_restores(max_restore_age: Duration) {
 
 /// Unconditionally reveal every concealed window (called on exit or pause).
 pub fn reveal_all() {
+    restore_all_process_tree_priorities();
     // Windows revealed asynchronously were already removed from `CONCEALED`, so
     // drain the worker queue first; otherwise a queued job could be abandoned at
     // process exit and leave that window stuck at alpha 0 / empty region.
@@ -1094,6 +1449,7 @@ mod tests {
             seen_unminimized_at: None,
             restore_started_at: None,
             last_reassert_at: None,
+            cached_tree: None,
         }
     }
 
@@ -1454,5 +1810,74 @@ mod tests {
                 let _ = DestroyWindow(hwnd);
             }
         }
+    }
+
+    #[test]
+    fn reveal_job_guard_rejects_superseded_or_reconcealed_hwnd() {
+        let key = 0x7777_0001isize;
+        let expected = bump_generation_and_get(key);
+        assert!(should_run_reveal_job(key, expected));
+
+        // If the HWND was immediately re-minimized and re-inserted into CONCEALED
+        // before the reveal worker ran, the stale reveal job must abort.
+        with_map(|m| {
+            m.insert(
+                key,
+                ConcealedEntry {
+                    had_layered: false,
+                    saved_region: None,
+                    region_cleared: false,
+                    concealed_at: Instant::now(),
+                    seen_unminimized_at: None,
+                    restore_started_at: None,
+                    last_reassert_at: None,
+                    cached_tree: None,
+                },
+            );
+        });
+        assert!(!should_run_reveal_job(key, expected));
+
+        // Removing from CONCEALED restores eligibility for the matching generation,
+        // while advancing generation invalidates the stale reveal job.
+        with_map(|m| {
+            m.remove(&key);
+        });
+        assert!(should_run_reveal_job(key, expected));
+        let newer = bump_generation_and_get(key);
+        assert_ne!(newer, expected);
+        assert!(!should_run_reveal_job(key, expected));
+    }
+
+    #[test]
+    fn restore_throttle_table_refcounts_shared_pids_without_overwriting_originals() {
+        let mut table = RestoreThrottleTable::default();
+        let mut applied = Vec::new();
+        table.acquire_lease(0xA, &[101, 102], |pid| {
+            applied.push(pid);
+            Some((0x20, Some(2)))
+        });
+        assert_eq!(applied, vec![101, 102]);
+
+        // Second window in the same process tree must NOT re-apply or overwrite saved classes.
+        table.acquire_lease(0xB, &[101, 102, 103], |pid| {
+            applied.push(pid);
+            Some((0x20, Some(2)))
+        });
+        assert_eq!(applied, vec![101, 102, 103]);
+
+        // Releasing 0xA keeps 101 & 102 throttled until 0xB releases too.
+        assert!(table.release_lease(0xA).is_empty());
+        let mut restored = table.release_lease(0xB);
+        restored.sort_by_key(|&(pid, _, _)| pid);
+        assert_eq!(
+            restored,
+            vec![(101, 0x20, Some(2)), (102, 0x20, Some(2)), (103, 0x20, Some(2))]
+        );
+        assert!(table.release_lease(0xB).is_empty());
+
+        // Protected shell/self binaries are never throttled.
+        assert!(is_protected_shell_or_self_exe(r"c:\windows\explorer.exe"));
+        assert!(is_protected_shell_or_self_exe(r"d:\winflow\winflow.exe"));
+        assert!(!is_protected_shell_or_self_exe(r"c:\apps\t3 code (beta).exe"));
     }
 }

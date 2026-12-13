@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, GENERIC_READ, HWND, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    ID3D11Device, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_RESOURCE_MISC_GENERATE_MIPS,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dwm::{
@@ -57,8 +58,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Maximum width or height for foreground / direct DXGI `PrintWindow` bitmaps before worker-side box downsampling.
 pub const MAX_CAPTURE_DIM: u32 = 2560;
 
-/// Maximum width or height for occluded background `PrintWindow` bitmaps (~2x supersampled for Mission Control cards).
-pub const MAX_BACKGROUND_CAPTURE_DIM: u32 = 1600;
+/// Maximum width or height for occluded background `PrintWindow` bitmaps (~1.6-2.8x supersampled
+/// for Mission Control cards while cutting UMA RAM and upload bandwidth by 36% vs 1600px).
+pub const MAX_BACKGROUND_CAPTURE_DIM: u32 = 1280;
 
 /// Minimum window dimensions eligible for `PrintWindow` capture.
 pub const MIN_WINDOW_DIM: i32 = 32;
@@ -66,8 +68,8 @@ pub const MIN_WINDOW_DIM: i32 = 32;
 /// Upper sanity cap on window capture dimensions to guard against corrupted window rects.
 const MAX_SAFE_CAPTURE_DIM: i32 = 16384;
 
-/// Number of background `PrintWindow` worker threads.
-const CAPTURE_WORKER_COUNT: usize = 3;
+/// Number of background `PrintWindow` worker threads (scratch buffers release after 1s idle).
+const CAPTURE_WORKER_COUNT: usize = 4;
 
 /// Timeout in milliseconds passed to `IDXGIOutputDuplication::AcquireNextFrame`.
 const DXGI_ACQUIRE_TIMEOUT_MS: u32 = 16;
@@ -102,6 +104,14 @@ impl CachedTexture {
             gpu,
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
             is_copy_target: false,
+        }
+    }
+
+    pub fn updatable(gpu: GpuTexture) -> Self {
+        Self {
+            gpu,
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            is_copy_target: true,
         }
     }
 }
@@ -338,16 +348,26 @@ fn copy_acquired_resource(
 }
 
 /// Allocate a `D3D11_USAGE_DEFAULT` shader-resource texture usable with `CopyResource` / `CopySubresourceRegion`.
-pub fn create_default_texture(
+/// When `mip_levels > 1`, also enables `BIND_RENDER_TARGET` and `GENERATE_MIPS` so
+/// hardware `GenerateMips` can populate downsampled thumbnail mip levels after a GPU copy.
+pub fn create_default_texture_with_mips(
     device: &ID3D11Device,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    mip_levels: u32,
 ) -> windows::core::Result<CachedTexture> {
+    let mip_levels = mip_levels.max(1);
+    let mut bind_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+    let mut misc_flags = 0u32;
+    if mip_levels > 1 {
+        bind_flags |= D3D11_BIND_RENDER_TARGET.0 as u32;
+        misc_flags |= D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32;
+    }
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
-        MipLevels: 1,
+        MipLevels: mip_levels,
         ArraySize: 1,
         Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
@@ -355,9 +375,9 @@ pub fn create_default_texture(
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        BindFlags: bind_flags,
         CPUAccessFlags: 0,
-        MiscFlags: 0,
+        MiscFlags: misc_flags,
     };
 
     unsafe {
@@ -383,6 +403,16 @@ pub fn create_default_texture(
     }
 }
 
+/// Allocate a `D3D11_USAGE_DEFAULT` shader-resource texture usable with `CopyResource` / `CopySubresourceRegion`.
+pub fn create_default_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> windows::core::Result<CachedTexture> {
+    create_default_texture_with_mips(device, width, height, format, 1)
+}
+
 /// Crop a desktop-clamped screen rectangle from `backdrop` into a per-HWND `GpuTexture` using `CopySubresourceRegion`.
 pub fn crop_window_from_backdrop(
     gpu: &GpuContext,
@@ -403,6 +433,7 @@ pub fn crop_window_from_backdrop(
 
     let crop_w = src_right - src_left;
     let crop_h = src_bottom - src_top;
+    let want_mips = GpuContext::mip_levels_for_size(crop_w, crop_h);
 
     let needs_recreate = match slot.as_ref() {
         Some(existing) => {
@@ -415,7 +446,7 @@ pub fn crop_window_from_backdrop(
     };
 
     if needs_recreate {
-        match create_default_texture(&gpu.device, crop_w, crop_h, backdrop.format) {
+        match create_default_texture_with_mips(&gpu.device, crop_w, crop_h, backdrop.format, want_mips) {
             Ok(tex) => *slot = Some(tex),
             Err(_) => return false,
         }
@@ -446,6 +477,9 @@ pub fn crop_window_from_backdrop(
             0,
             Some(&src_box),
         );
+        if want_mips > 1 {
+            gpu.context.GenerateMips(&dst.gpu.srv);
+        }
     }
 
     true
@@ -2311,6 +2345,7 @@ pub fn capture_desktop_surface_with_icons(
 
 struct JobQueue {
     pending: VecDeque<HwndKey>,
+    paused: bool,
     shutdown: bool,
 }
 
@@ -2327,8 +2362,8 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Background 2-thread `PrintWindow` capture pool with in-flight HWND deduplication,
-/// per-worker reusable `GdiCaptureTarget` scratch buffers, and 3-second idle trimming.
+/// Background 4-thread `PrintWindow` capture pool with in-flight HWND deduplication,
+/// per-worker reusable `GdiCaptureTarget` scratch buffers, and 1-second idle trimming.
 pub struct AsyncCapturePool {
     job_queue: Arc<(Mutex<JobQueue>, Condvar)>,
     result_rx: Receiver<CapturedWindowBitmap>,
@@ -2347,6 +2382,7 @@ impl AsyncCapturePool {
         let job_queue = Arc::new((
             Mutex::new(JobQueue {
                 pending: VecDeque::new(),
+                paused: false,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -2373,16 +2409,19 @@ impl AsyncCapturePool {
                             if guard.shutdown {
                                 break None;
                             }
-                            if let Some(hwnd) = guard.pending.pop_front() {
-                                break Some(hwnd);
+                            if !guard.paused {
+                                if let Some(hwnd) = guard.pending.pop_front() {
+                                    break Some(hwnd);
+                                }
                             }
                             let Ok((new_guard, timeout_res)) =
-                                cvar.wait_timeout(guard, Duration::from_secs(3))
+                                cvar.wait_timeout(guard, Duration::from_secs(1))
                             else {
                                 break None;
                             };
                             guard = new_guard;
-                            if timeout_res.timed_out() && guard.pending.is_empty() {
+                            if timeout_res.timed_out() && (guard.paused || guard.pending.is_empty())
+                            {
                                 scratch = None;
                             }
                         }
@@ -2497,6 +2536,57 @@ impl AsyncCapturePool {
                 cvar.notify_one();
             }
         }
+    }
+
+    /// Pause or resume background `PrintWindow` workers so active 180Hz animations never
+    /// contend with `PW_RENDERFULLCONTENT` inside `dwm.exe`.
+    pub fn set_paused(&self, paused: bool) {
+        let (lock, cvar) = &*self.job_queue;
+        let should_notify = if let Ok(mut guard) = lock.lock() {
+            let changed = guard.paused != paused;
+            guard.paused = paused;
+            changed && !paused && !guard.pending.is_empty()
+        } else {
+            false
+        };
+        if should_notify {
+            cvar.notify_all();
+        }
+    }
+
+    /// Cancel queued (not yet started) capture jobs and discard stale completed bitmaps so
+    /// closing the overlay or entering idle trim frees CPU bitmap RAM immediately.
+    pub fn clear_pending_and_results(&self) {
+        let (lock, _cvar) = &*self.job_queue;
+        let cancelled: Vec<HwndKey> = if let Ok(mut guard) = lock.lock() {
+            guard.pending.drain(..).collect()
+        } else {
+            Vec::new()
+        };
+        if !cancelled.is_empty() {
+            if let Ok(mut in_flight) = self.in_flight.lock() {
+                for hwnd in cancelled {
+                    in_flight.remove(&hwnd);
+                }
+            }
+        }
+        self.drain_results();
+    }
+
+    /// Returns `true` if any HWND in `hwnds` is still queued or actively being captured by a worker.
+    pub fn has_any_in_flight(&self, hwnds: &[HwndKey]) -> bool {
+        if hwnds.is_empty() {
+            return false;
+        }
+        match self.in_flight.lock() {
+            Ok(guard) => hwnds.iter().any(|h| guard.contains(h)),
+            Err(_) => false,
+        }
+    }
+
+    /// Returns `true` if any completed capture bitmap is waiting in the result channel.
+    pub fn has_pending_results(&self) -> bool {
+        !self.result_rx.is_empty()
     }
 
     /// Discard any stale completed captures queued in the result channel (e.g. on idle trim).
