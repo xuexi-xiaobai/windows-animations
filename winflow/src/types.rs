@@ -89,11 +89,21 @@ pub struct TrackedWindowInfo {
 pub enum AppCommand {
     /// Pre-warm GPU overlay buffers on MouseDown so a cold-wake PreHold at MouseUp has zero flash.
     PreWarmOverlay,
+    /// Pre-capture an isolated `PrintWindow(PW_RENDERFULLCONTENT)` snapshot of an occluded
+    /// background window on MouseDown before it minimizes, keeping foreground windows out of
+    /// its texture and avoiding any capture latency at MouseUp.
+    CaptureIsolatedSnapshot {
+        hwnd: isize,
+        rect: RectPx,
+    },
     /// Pre-commit a pixel-identical static overlay frame BEFORE the minimize click
     /// is delivered to the target app, completely eliminating the 1-2 frame blank flash.
     PreHoldFrame {
         hwnd: isize,
         rect: RectPx,
+        /// `true` when the overlay has already been placed strictly below any occluding
+        /// upper window so holding an occluded background window cannot draw over it.
+        allow_occluded: bool,
         ack: crossbeam_channel::Sender<()>,
     },
     /// Cancel stale pre-hold frames when foreground changes, while keeping any

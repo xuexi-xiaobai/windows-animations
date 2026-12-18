@@ -42,12 +42,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, FindWindowW, GetWindowLongPtrW, IsWindowVisible,
-    RegisterClassW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, GWL_EXSTYLE, HCURSOR,
-    HICON, HMENU, HTTRANSPARENT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WDA_EXCLUDEFROMCAPTURE, WM_NCHITTEST, WNDCLASSW,
-    WNDCLASS_STYLES, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, FindWindowW, GetWindowLongPtrW, IsIconic, IsWindow,
+    IsWindowVisible, RegisterClassW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, HCURSOR, HICON, HMENU, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    WDA_EXCLUDEFROMCAPTURE, WM_NCHITTEST, WNDCLASSW, WNDCLASS_STYLES, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const OVERLAY_CLASS: &str = "WinFlowOverlayClass";
@@ -185,10 +186,13 @@ pub fn create_overlay_hwnd(
         // below is the real success check.
         let _ = RegisterClassW(&wc);
 
-        // No redirection bitmap (DComp owns the surface), transparent so
-        // the window never intercepts mouse input, tool window so it stays out of
-        // the taskbar / Alt+Tab, topmost so it floats above every normal app.
+        // No redirection bitmap (DComp owns the surface), layered + transparent so
+        // Windows skips this window for ALL cross-process mouse hit-testing (without
+        // WS_EX_LAYERED, WS_EX_TRANSPARENT is same-thread only and steals WM_LBUTTONUP
+        // from WinUI/XAML titlebars like Windows Terminal), tool window so it stays out
+        // of the taskbar / Alt+Tab, topmost so it floats above every normal app.
         let ex_style = WS_EX_NOREDIRECTIONBITMAP
+            | WS_EX_LAYERED
             | WS_EX_TRANSPARENT
             | WS_EX_TOOLWINDOW
             | WS_EX_TOPMOST
@@ -265,6 +269,29 @@ unsafe fn find_visible_taskbar() -> Option<(HWND, bool)> {
     Some((tray, is_topmost))
 }
 
+/// Ensure `overlay_hwnd` sits in the topmost Z-order band (`want_topmost == true`) or the
+/// normal non-topmost band (`want_topmost == false`) without activating or changing visibility.
+unsafe fn ensure_overlay_topmost_band(overlay_hwnd: HWND, want_topmost: bool) {
+    let is_topmost =
+        (GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+    if is_topmost != want_topmost {
+        let band = if want_topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            overlay_hwnd,
+            band,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// Show `overlay_hwnd` at `overlay_rect`, inserted strictly below `Shell_TrayWnd`
 /// inside the topmost Z-order band whenever the taskbar is visible and topmost.
 /// Must be called on the UI thread that owns `overlay_hwnd`.
@@ -273,6 +300,7 @@ pub fn show_overlay_below_taskbar(overlay_hwnd: HWND, overlay_rect: RectPx) {
         return;
     }
     unsafe {
+        ensure_overlay_topmost_band(overlay_hwnd, true);
         let insert_after = match find_visible_taskbar() {
             Some((tray, true)) => tray,
             _ => HWND_TOPMOST,
@@ -280,6 +308,41 @@ pub fn show_overlay_below_taskbar(overlay_hwnd: HWND, overlay_rect: RectPx) {
         let _ = SetWindowPos(
             overlay_hwnd,
             insert_after,
+            overlay_rect.left,
+            overlay_rect.top,
+            overlay_rect.width(),
+            overlay_rect.height(),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+/// Show `overlay_hwnd` at `overlay_rect` positioned strictly BELOW `below_hwnd` in Z-order,
+/// so a background window's Genie minimize animation plays behind foreground overlapping
+/// windows with their live content, rounded corners, and native drop shadows intact.
+///
+/// Falls back to [`show_overlay_below_taskbar`] if `below_hwnd` is no longer valid/visible.
+/// Must be called on the UI thread that owns `overlay_hwnd`.
+pub fn show_overlay_below_window(overlay_hwnd: HWND, overlay_rect: RectPx, below_hwnd: HWND) {
+    if overlay_hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        if below_hwnd.is_invalid()
+            || below_hwnd == overlay_hwnd
+            || !IsWindow(below_hwnd).as_bool()
+            || !IsWindowVisible(below_hwnd).as_bool()
+            || IsIconic(below_hwnd).as_bool()
+        {
+            show_overlay_below_taskbar(overlay_hwnd, overlay_rect);
+            return;
+        }
+        let below_is_topmost =
+            (GetWindowLongPtrW(below_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+        ensure_overlay_topmost_band(overlay_hwnd, below_is_topmost);
+        let _ = SetWindowPos(
+            overlay_hwnd,
+            below_hwnd,
             overlay_rect.left,
             overlay_rect.top,
             overlay_rect.width(),
@@ -982,4 +1045,73 @@ fn present_sc_dirty(
         swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, WindowFromPoint};
+
+    #[test]
+    #[ignore = "flashes a 20ms magenta frame on the live desktop to verify DComp visibility"]
+    fn overlay_layered_dcomp_is_click_through_and_visible() {
+        let Ok(gpu) = GpuContext::new_for_primary_monitor() else {
+            return;
+        };
+        let (hwnd, _) =
+            create_overlay_hwnd(gpu.monitor, false).expect("create_overlay_hwnd should succeed");
+        let overlay =
+            DirectCompOverlay::new(&gpu, hwnd).expect("DirectCompOverlay::new should succeed");
+        let rect = overlay.rect();
+        show_overlay_below_taskbar(hwnd, rect);
+
+        // Verify cross-process click-through: WindowFromPoint must NOT return our overlay.
+        let probe = POINT {
+            x: rect.left + 120,
+            y: rect.top + 120,
+        };
+        let hit = unsafe { WindowFromPoint(probe) };
+        assert_ne!(
+            hit, hwnd,
+            "WinFlow overlay must never steal hit-testing (would break Windows Terminal minimize)"
+        );
+
+        // Render a solid bright magenta frame on anim_visual and verify DWM actually composites it
+        // visibly with WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT.
+        unsafe {
+            gpu.context
+                .ClearRenderTargetView(overlay.anim_rtv(), &[1.0, 0.0, 1.0, 1.0]);
+        }
+        let _ = overlay.present_anim_immediate();
+        let _ = overlay.commit();
+        overlay.wait_for_commit_completion();
+        DirectCompOverlay::wait_for_dwm_flush();
+        DirectCompOverlay::wait_for_dwm_flush();
+
+        let pixel = unsafe {
+            let dc = GetDC(HWND::default());
+            let c = GetPixel(dc, probe.x, probe.y);
+            let _ = ReleaseDC(HWND::default(), dc);
+            c.0
+        };
+        let r = pixel & 0xFF;
+        let g = (pixel >> 8) & 0xFF;
+        let b = (pixel >> 16) & 0xFF;
+
+        hide_overlay(hwnd);
+        overlay.clear_anim_transparent(&gpu.context);
+        let _ = overlay.present_anim_immediate();
+        let _ = overlay.commit();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+
+        eprintln!("overlay_layered_dcomp pixel=({r},{g},{b}) hit_stole={}", hit == hwnd);
+        assert!(
+            r > 200 && g < 55 && b > 200,
+            "WS_EX_LAYERED + WS_EX_NOREDIRECTIONBITMAP DComp overlay must render visibly, got rgb=({r},{g},{b})"
+        );
+    }
 }

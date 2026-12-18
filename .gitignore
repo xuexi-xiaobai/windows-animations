@@ -26,3 +26,7 @@ flowstage/verify_out/
 Thumbs.db
 *.tmp
 *.bak
+
+# Local handoff & prompt notes
+winflow/Prompt.md
+winflow/WINFLOW_HANDOFF.md

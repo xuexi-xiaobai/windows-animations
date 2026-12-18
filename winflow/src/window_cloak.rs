@@ -29,7 +29,8 @@ use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, COLORREF, HANDLE, HWND, LPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetWindowRgn, RedrawWindow, SetWindowRgn, COMPLEXREGION, HGDIOBJ,
-    HRGN, NULLREGION, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, SIMPLEREGION,
+    HRGN, NULLREGION, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+    SIMPLEREGION,
 };
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Threading::{
@@ -99,6 +100,86 @@ static CONCEALED: Mutex<Option<HashMap<isize, ConcealedEntry>>> = Mutex::new(Non
 /// Tracks HWNDs that recently started restoring so a racing background conceal worker
 /// never conceals a window that was just interrupted back to visible.
 static RESTORE_GENERATION: Mutex<Option<HashMap<isize, u64>>> = Mutex::new(None);
+/// Serializes cross-process Win32 cloak/reveal style & region mutations so a rapid
+/// Minimize -> Restore -> Minimize sequence can never interleave `GWL_EXSTYLE` / `SetWindowRgn`.
+static CLOAK_MUTATION_LOCK: Mutex<()> = Mutex::new(());
+/// Remembers the true pre-WinFlow `WS_EX_LAYERED` bit across rapid Minimize/Restore cycles
+/// until `restore_hwnd_visibility` finishes stripping `WS_EX_LAYERED`.
+static ORIGINAL_HAD_LAYERED: Mutex<Option<HashMap<isize, bool>>> = Mutex::new(None);
+/// Tracks `(timestamp, reveal_in_flight)` per HWND so `RefreshSnapshot` / `PreHoldFrame` /
+/// `MinimizeStart` never capture an unpainted black frame during or right after un-cloaking.
+static RECENT_REVEAL: Mutex<Option<HashMap<isize, (Instant, bool)>>> = Mutex::new(None);
+
+fn remember_original_had_layered(hwnd_raw: isize, had_layered: bool) {
+    let mut guard = ORIGINAL_HAD_LAYERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(HashMap::new)
+        .entry(hwnd_raw)
+        .or_insert(had_layered);
+}
+
+fn cached_original_had_layered(hwnd_raw: isize) -> Option<bool> {
+    let mut guard = ORIGINAL_HAD_LAYERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).get(&hwnd_raw).copied()
+}
+
+fn forget_original_had_layered(hwnd_raw: isize) {
+    let mut guard = ORIGINAL_HAD_LAYERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(&hwnd_raw);
+    }
+}
+
+fn resolve_true_had_layered(prop_had: usize, cached_orig: Option<bool>, live_layered: bool) -> bool {
+    if prop_had == 1 {
+        false
+    } else if prop_had == 2 {
+        true
+    } else {
+        cached_orig.unwrap_or(live_layered)
+    }
+}
+
+fn mark_reveal_in_flight(hwnd_raw: isize, in_flight: bool) {
+    let mut guard = RECENT_REVEAL.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(hwnd_raw, (Instant::now(), in_flight));
+    if map.len() > 128 {
+        let now = Instant::now();
+        map.retain(|_, &mut (ts, active)| {
+            active || now.saturating_duration_since(ts) < Duration::from_secs(2)
+        });
+    }
+}
+
+/// Returns `true` while an async un-cloak job is still running or within `window` after
+/// un-cloaking finished (so hardware-accelerated windows have time to repaint before any
+/// fresh desktop snapshot is cached).
+pub fn is_recently_revealed(hwnd_raw: isize, window: Duration) -> bool {
+    let mut guard = RECENT_REVEAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
+        return false;
+    };
+    let Some(&(ts, in_flight)) = map.get(&hwnd_raw) else {
+        return false;
+    };
+    in_flight || ts.elapsed() < window
+}
+
+/// Returns `true` only while an async un-cloak job for `hwnd_raw` is actively queued/running.
+pub fn is_reveal_in_flight(hwnd_raw: isize) -> bool {
+    let mut guard = RECENT_REVEAL.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_mut()
+        .and_then(|m| m.get(&hwnd_raw).copied())
+        .is_some_and(|(_, in_flight)| in_flight)
+}
 
 #[link(name = "gdi32")]
 extern "system" {
@@ -392,11 +473,15 @@ fn restore_all_process_tree_priorities() {
 }
 
 /// RAII guard that signals reveal completion when a `RevealJob` finishes or drops.
-struct RevealDoneGuard(Arc<AtomicBool>);
+struct RevealDoneGuard {
+    hwnd_raw: isize,
+    done: Arc<AtomicBool>,
+}
 
 impl Drop for RevealDoneGuard {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        mark_reveal_in_flight(self.hwnd_raw, false);
+        self.done.store(true, Ordering::Release);
     }
 }
 
@@ -713,50 +798,49 @@ pub fn conceal_for_restore(hwnd_raw: isize, expected_gen: u64) -> bool {
 
         if let Some((had_layered, prev_region_cleared, has_saved_region)) = tracked_state {
             let mut touched_alpha = false;
-            if !is_window_alpha_zero(hwnd_raw) {
-                match apply_alpha_zero_with_props(hwnd, hwnd_raw, expected_gen, had_layered, true) {
-                    Some(true) => touched_alpha = true,
-                    Some(false) => {}
-                    None => {
-                        if !is_concealed(hwnd_raw) {
-                            restore_hwnd_visibility(
-                                hwnd_raw,
-                                had_layered,
-                                None,
-                                prev_region_cleared,
-                                RevealMode::Async,
-                            );
-                        }
-                        return false;
-                    }
-                }
-            }
-
             let mut newly_saved: Option<SavedRgn> = None;
             let mut final_region_cleared = prev_region_cleared;
             let mut touched_region = false;
-            if !prev_region_cleared || !is_window_region_empty(hwnd) {
-                if current_gen(hwnd_raw) != expected_gen || !IsIconic(hwnd).as_bool() {
-                    if touched_alpha && !is_concealed(hwnd_raw) {
-                        restore_hwnd_visibility(
-                            hwnd_raw,
-                            had_layered,
-                            None,
-                            prev_region_cleared,
-                            RevealMode::Async,
-                        );
+            let mut need_rollback_early = false;
+            {
+                let _mutation_guard = CLOAK_MUTATION_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !is_window_alpha_zero(hwnd_raw) {
+                    match apply_alpha_zero_with_props(hwnd, hwnd_raw, expected_gen, had_layered, true)
+                    {
+                        Some(true) => touched_alpha = true,
+                        Some(false) => {}
+                        None => need_rollback_early = true,
                     }
-                    return false;
                 }
-                let applied = if has_saved_region {
-                    set_empty_window_region(hwnd)
-                } else {
-                    apply_empty_region(hwnd, &mut newly_saved)
-                };
-                if applied {
-                    final_region_cleared = true;
-                    touched_region = true;
+                if !need_rollback_early && (!prev_region_cleared || !is_window_region_empty(hwnd)) {
+                    if current_gen(hwnd_raw) != expected_gen || !IsIconic(hwnd).as_bool() {
+                        need_rollback_early = true;
+                    } else {
+                        let applied = if has_saved_region {
+                            set_empty_window_region(hwnd)
+                        } else {
+                            apply_empty_region(hwnd, &mut newly_saved)
+                        };
+                        if applied {
+                            final_region_cleared = true;
+                            touched_region = true;
+                        }
+                    }
                 }
+            }
+            if need_rollback_early {
+                if !is_concealed(hwnd_raw) {
+                    restore_hwnd_visibility(
+                        hwnd_raw,
+                        had_layered,
+                        newly_saved,
+                        prev_region_cleared,
+                        RevealMode::Async,
+                    );
+                }
+                return false;
             }
 
             let alpha_active = is_window_alpha_zero(hwnd_raw);
@@ -810,8 +894,15 @@ pub fn conceal_for_restore(hwnd_raw: isize, expected_gen: u64) -> bool {
             };
         }
 
+        let _mutation_guard = CLOAK_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let had_layered = (ex_style & (WS_EX_LAYERED.0 as isize)) != 0;
+        let prop_had = GetPropW(hwnd, PROP_HAD_LAYERED).0 as usize;
+        let live_layered = (ex_style & (WS_EX_LAYERED.0 as isize)) != 0;
+        let had_layered =
+            resolve_true_had_layered(prop_had, cached_original_had_layered(hwnd_raw), live_layered);
+        remember_original_had_layered(hwnd_raw, had_layered);
 
         // Empty HRGN alone leaves a full-size DWM backdrop on maximized
         // DirectComposition windows. Preserve the alpha guard as well.
@@ -822,6 +913,7 @@ pub fn conceal_for_restore(hwnd_raw: isize, expected_gen: u64) -> bool {
 
         let mut saved_region: Option<SavedRgn> = None;
         let region_cleared = apply_empty_region(hwnd, &mut saved_region);
+        drop(_mutation_guard);
         let cached_tree = snapshot_same_exe_tree(hwnd_raw);
 
         let inserted = with_map(|m| {
@@ -984,8 +1076,12 @@ fn dispatch_restore_async(
 /// an `Arc<AtomicBool>` flipped to `true` once the cross-process Win32 reveal job finishes.
 pub fn reveal_window_async_with_signal(hwnd_raw: isize) -> Arc<AtomicBool> {
     restore_process_tree_priority(hwnd_raw);
+    mark_reveal_in_flight(hwnd_raw, true);
     let done = Arc::new(AtomicBool::new(false));
-    let guard = RevealDoneGuard(Arc::clone(&done));
+    let guard = RevealDoneGuard {
+        hwnd_raw,
+        done: Arc::clone(&done),
+    };
     let expected_gen = bump_generation_and_get(hwnd_raw);
     let entry = with_map(|m| m.remove(&hwnd_raw));
     match entry {
@@ -1361,20 +1457,27 @@ fn restore_hwnd_visibility(
     region_cleared: bool,
     mode: RevealMode,
 ) {
+    let _mutation_guard = CLOAK_MUTATION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
         if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+            forget_original_had_layered(hwnd_raw);
             return;
         }
+        let prop_had = GetPropW(hwnd, PROP_HAD_LAYERED).0 as usize;
+        let true_had_layered =
+            resolve_true_had_layered(prop_had, cached_original_had_layered(hwnd_raw), had_layered);
         let _ = RemovePropW(hwnd, PROP_CONCEALED);
         let _ = RemovePropW(hwnd, PROP_HAD_LAYERED);
         let _ = RemovePropW(hwnd, PROP_REGION_CLEARED);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let is_layered = (ex_style & (WS_EX_LAYERED.0 as isize)) != 0;
-        let style_changed = !had_layered && is_layered;
+        let style_changed = !true_had_layered && is_layered;
         if is_layered {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            if !had_layered {
+            if !true_had_layered {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !(WS_EX_LAYERED.0 as isize));
             }
         }
@@ -1384,11 +1487,12 @@ fn restore_hwnd_visibility(
                 let _ = DeleteObject(HGDIOBJ(rgn.0));
             }
         }
+        if !is_concealed(hwnd_raw) {
+            forget_original_had_layered(hwnd_raw);
+        }
         // Force DWM/client repaint so Chromium/Electron/WinUI surfaces suspended while
-        // minimized never remain blank after un-layering.
-        // Skip SWP_FRAMECHANGED when we did not modify GWL_EXSTYLE (for example when a
-        // borderless CEF window already stripped WS_EX_LAYERED) to avoid extra WM_NCCALCSIZE.
-        if style_changed {
+        // minimized never remain black after un-layering or restoring from empty HRGN.
+        if style_changed || region_cleared {
             let _ = SetWindowPos(
                 hwnd,
                 HWND::default(),
@@ -1405,12 +1509,12 @@ fn restore_hwnd_visibility(
             );
         }
         // RDW_UPDATENOW is synchronous cross-process: only shutdown/healing paths may
-        // wait for the repaint. The frame loop's async mode just invalidates; the
-        // overlay still covers the window until the next vblank, so no flash appears.
+        // wait for the repaint. The frame loop's async mode invalidates & erases without
+        // blocking the GPU thread; the overlay still covers the window until next vblank.
         let redraw_flags = if mode == RevealMode::Blocking {
-            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW
         } else {
-            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN
         };
         let _ = RedrawWindow(hwnd, None, HRGN::default(), redraw_flags);
     }
@@ -1879,5 +1983,23 @@ mod tests {
         assert!(is_protected_shell_or_self_exe(r"c:\windows\explorer.exe"));
         assert!(is_protected_shell_or_self_exe(r"d:\winflow\winflow.exe"));
         assert!(!is_protected_shell_or_self_exe(r"c:\apps\t3 code (beta).exe"));
+    }
+
+    #[test]
+    fn resolve_true_had_layered_never_misreads_winflow_own_layered_bit() {
+        // Explicit PROP_HAD_LAYERED tag always wins over live WS_EX_LAYERED.
+        assert!(!resolve_true_had_layered(1, None, true));
+        assert!(!resolve_true_had_layered(1, Some(true), true));
+        assert!(resolve_true_had_layered(2, Some(false), false));
+
+        // Rapid Minimize #2 after Minimize #1 removed PROP_HAD_LAYERED (prop == 0) while
+        // WinFlow's own WS_EX_LAYERED is still briefly present on the HWND: cached original
+        // `Some(false)` prevents permanently poisoning `had_layered = true`.
+        assert!(!resolve_true_had_layered(0, Some(false), true));
+        assert!(resolve_true_had_layered(0, Some(true), false));
+
+        // First-ever observation of a window falls back to live WS_EX_LAYERED.
+        assert!(!resolve_true_had_layered(0, None, false));
+        assert!(resolve_true_had_layered(0, None, true));
     }
 }

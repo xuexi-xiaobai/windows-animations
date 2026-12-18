@@ -158,6 +158,7 @@ struct AltTabState {
     preview_alpha: Spring1D,
     preview_panel_rect: Option<SpringRect>,
     preview_cards: Vec<AltTabPreviewCardState>,
+    pending_restore_hwnd: Option<HwndKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +198,7 @@ struct MissionControlState {
     expand_deadline: Option<Instant>,
     collapse_deadline: Option<Instant>,
     activated_hwnd: Option<HwndKey>,
+    pending_restore_hwnd: Option<HwndKey>,
     handoff_progress: f32,
     entry_z_locked: bool,
     cards: Vec<MissionCardState>,
@@ -437,6 +439,7 @@ impl Animator {
             preview_alpha: Spring1D::new(0.0),
             preview_panel_rect: None,
             preview_cards: Vec::new(),
+            pending_restore_hwnd: None,
         });
     }
 
@@ -540,6 +543,7 @@ impl Animator {
             expand_deadline: None,
             collapse_deadline: None,
             activated_hwnd: None,
+            pending_restore_hwnd: None,
             handoff_progress: 0.0,
             entry_z_locked: true,
             cards,
@@ -844,6 +848,18 @@ impl Animator {
             InputEvent::Cancel => {
                 self.begin_alt_tab_exit();
                 AnimatorAction::None
+            }
+            InputEvent::TaskbarAppClick { hwnd, is_minimized } => {
+                if !is_minimized {
+                    self.commit_alt_tab_immediately();
+                    AnimatorAction::ActivateWindow(hwnd)
+                } else {
+                    if let Some(at) = &mut self.alt_tab {
+                        at.pending_restore_hwnd = Some(hwnd);
+                    }
+                    self.begin_alt_tab_exit();
+                    AnimatorAction::None
+                }
             }
             _ => AnimatorAction::None,
         }
@@ -1181,9 +1197,14 @@ impl Animator {
             && at.hud_alpha.value <= 0.02
             && at.preview_alpha.value <= 0.02
         {
+            let pending_restore = at.pending_restore_hwnd.take();
             self.mode = OverlayMode::Hidden;
             self.exiting = false;
             self.alt_tab = None;
+            let action = match pending_restore {
+                Some(hwnd) => AnimatorAction::HiddenAndRestore(hwnd),
+                None => AnimatorAction::Hidden,
+            };
             return (
                 RenderScene {
                     mode: OverlayMode::Hidden,
@@ -1192,7 +1213,7 @@ impl Animator {
                     is_animating: false,
                     ..Default::default()
                 },
-                AnimatorAction::Hidden,
+                action,
             );
         }
 
@@ -1362,9 +1383,31 @@ impl Animator {
                     self.pointer_pos = Some(PointF::new(x, y));
                     if let HitTarget::MissionCard { hwnd, .. } = self.hit_test_mission(x, y) {
                         if self.mission.as_ref().and_then(|m| m.activated_hwnd) != Some(hwnd) {
+                            if let Some(mc) = &mut self.mission {
+                                mc.pending_restore_hwnd = None;
+                            }
                             self.begin_mission_exit(Some(hwnd));
                             return AnimatorAction::ActivateWindow(hwnd);
                         }
+                    }
+                    AnimatorAction::None
+                }
+                InputEvent::TaskbarAppClick { hwnd, is_minimized } => {
+                    let has_card = !is_minimized
+                        && self
+                            .mission
+                            .as_ref()
+                            .is_some_and(|mc| mc.cards.iter().any(|c| c.hwnd == hwnd));
+                    if has_card {
+                        if self.mission.as_ref().and_then(|m| m.activated_hwnd) != Some(hwnd) {
+                            if let Some(mc) = &mut self.mission {
+                                mc.pending_restore_hwnd = None;
+                            }
+                            self.begin_mission_exit(Some(hwnd));
+                            return AnimatorAction::ActivateWindow(hwnd);
+                        }
+                    } else if let Some(mc) = &mut self.mission {
+                        mc.pending_restore_hwnd = Some(hwnd);
                     }
                     AnimatorAction::None
                 }
@@ -1475,6 +1518,26 @@ impl Animator {
             InputEvent::WinTabTrigger | InputEvent::Cancel => {
                 self.begin_mission_exit(None);
                 AnimatorAction::None
+            }
+            InputEvent::TaskbarAppClick { hwnd, is_minimized } => {
+                let has_card = !is_minimized
+                    && self
+                        .mission
+                        .as_ref()
+                        .is_some_and(|mc| mc.cards.iter().any(|c| c.hwnd == hwnd));
+                if has_card {
+                    if let Some(mc) = &mut self.mission {
+                        mc.pending_restore_hwnd = None;
+                    }
+                    self.begin_mission_exit(Some(hwnd));
+                    AnimatorAction::ActivateWindow(hwnd)
+                } else {
+                    if let Some(mc) = &mut self.mission {
+                        mc.pending_restore_hwnd = Some(hwnd);
+                    }
+                    self.begin_mission_exit(None);
+                    AnimatorAction::None
+                }
             }
             _ => AnimatorAction::None,
         }
@@ -1648,6 +1711,7 @@ impl Animator {
             let top_hwnd = mc.activated_hwnd;
             mc.handoff_progress = 0.0;
             mc.activated_hwnd = None;
+            mc.pending_restore_hwnd = None;
             mc.entry_z_locked = true;
             mc.expand_deadline = None;
             mc.collapse_deadline = None;
@@ -1792,9 +1856,14 @@ impl Animator {
             }
 
             if mc.handoff_progress >= 1.0 {
+                let pending_restore = mc.pending_restore_hwnd.take();
                 self.mode = OverlayMode::Hidden;
                 self.exiting = false;
                 self.mission = None;
+                let action = match pending_restore {
+                    Some(hwnd) => AnimatorAction::HiddenAndRestore(hwnd),
+                    None => AnimatorAction::Hidden,
+                };
                 return (
                     RenderScene {
                         mode: OverlayMode::Hidden,
@@ -1803,7 +1872,7 @@ impl Animator {
                         is_animating: false,
                         ..Default::default()
                     },
-                    AnimatorAction::Hidden,
+                    action,
                 );
             }
         }
@@ -4112,5 +4181,100 @@ mod tests {
             }
         }
         assert!(saw_dissolve_native);
+    }
+
+    #[test]
+    fn mission_taskbar_click_restored_app_matches_card_click() {
+        let m = test_monitor();
+        let cfg = FlowStageConfig::default();
+        let mut anim = Animator::new(m, cfg);
+        let mut t = Instant::now();
+        anim.open_mission_control(
+            vec![make_group(100, "Editor", 1), make_group(200, "Browser", 1)],
+            t,
+        );
+        for _ in 0..240 {
+            t += Duration::from_millis(6);
+            if !anim.tick(0.006, t).0.is_animating {
+                break;
+            }
+        }
+
+        // Clicking restored Browser (hwnd=200) on taskbar behaves identically to clicking its card.
+        let act = anim.handle_input(
+            InputEvent::TaskbarAppClick {
+                hwnd: HwndKey(200),
+                is_minimized: false,
+            },
+            t,
+        );
+        assert_eq!(act, AnimatorAction::ActivateWindow(HwndKey(200)));
+        assert!(anim.is_exiting());
+
+        // Browser card must be promoted to front (z_index = 250) during exit flight.
+        t += Duration::from_millis(16);
+        let (scene, _) = anim.tick(0.016, t);
+        let browser_z = scene
+            .window_cards
+            .iter()
+            .find(|c| c.hwnd == HwndKey(200))
+            .unwrap()
+            .z_index;
+        assert_eq!(browser_z, 250);
+
+        // Exit completes with plain AnimatorAction::Hidden (no post-hide restore).
+        let mut end_action = AnimatorAction::None;
+        for _ in 0..300 {
+            t += Duration::from_millis(6);
+            let (s, a) = anim.tick(0.006, t);
+            if !s.should_be_visible {
+                end_action = a;
+                break;
+            }
+        }
+        assert_eq!(end_action, AnimatorAction::Hidden);
+    }
+
+    #[test]
+    fn mission_taskbar_click_minimized_app_rolls_back_then_restores() {
+        let m = test_monitor();
+        let cfg = FlowStageConfig::default();
+        let mut anim = Animator::new(m, cfg);
+        let mut t = Instant::now();
+        anim.open_mission_control(
+            vec![make_group(100, "Editor", 1), make_group(200, "Browser", 1)],
+            t,
+        );
+        for _ in 0..240 {
+            t += Duration::from_millis(6);
+            if !anim.tick(0.006, t).0.is_animating {
+                break;
+            }
+        }
+
+        // Clicking minimized Terminal (hwnd=999, not in Mission Control cards) on taskbar:
+        // must NOT activate immediately; must roll back to pre-entry state first, then emit HiddenAndRestore(999).
+        let act = anim.handle_input(
+            InputEvent::TaskbarAppClick {
+                hwnd: HwndKey(999),
+                is_minimized: true,
+            },
+            t,
+        );
+        assert_eq!(act, AnimatorAction::None);
+        assert!(anim.is_exiting());
+        // Rolls back to pre-entry foreground window (100), not the minimized target (999).
+        assert_eq!(anim.active_exit_activated_hwnd(), Some(HwndKey(100)));
+
+        let mut end_action = AnimatorAction::None;
+        for _ in 0..300 {
+            t += Duration::from_millis(6);
+            let (s, a) = anim.tick(0.006, t);
+            if !s.should_be_visible {
+                end_action = a;
+                break;
+            }
+        }
+        assert_eq!(end_action, AnimatorAction::HiddenAndRestore(HwndKey(999)));
     }
 }

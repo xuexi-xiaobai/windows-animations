@@ -8,11 +8,14 @@ use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use windows::core::{Error, Interface, Result};
-use windows::Win32::Foundation::{E_POINTER, HWND};
+use windows::Win32::Foundation::{BOOL, E_POINTER, HWND, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_RESOURCE_MISC_GENERATE_MIPS,
     D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -20,8 +23,13 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, SRCCOPY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, GW_HWNDPREV,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 use crate::gpu::GpuContext;
@@ -597,5 +605,364 @@ fn capture_via_gdi_to_vram(
         let _ = ReleaseDC(HWND::default(), screen_dc);
 
         frame
+    }
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
+}
+
+const PW_RENDERFULLCONTENT: u32 = 2;
+const PW_DEFAULT: u32 = 0;
+
+const OCCLUSION_IGNORED_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "WinFlowOverlayClass",
+    "FlowStageOverlayClass",
+    "tooltips_class32",
+];
+
+fn rects_overlap_significantly(a: RectPx, b: RectPx) -> bool {
+    let ow = a.right.min(b.right) - a.left.max(b.left);
+    let oh = a.bottom.min(b.bottom) - a.top.max(b.top);
+    ow >= 16 && oh >= 16
+}
+
+fn is_ignored_occlusion_class(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&buf[..len as usize]);
+    OCCLUSION_IGNORED_CLASSES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(&name))
+}
+
+fn query_upper_window_rect(hwnd: HWND) -> Option<RectPx> {
+    unsafe {
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
+        {
+            let rect = RectPx::new(r.left, r.top, r.right, r.bottom);
+            if rect.width() >= 16 && rect.height() >= 16 {
+                return Some(rect);
+            }
+        }
+        if GetWindowRect(hwnd, &mut r).is_ok() {
+            let rect = RectPx::new(r.left, r.top, r.right, r.bottom);
+            if rect.width() >= 16 && rect.height() >= 16 {
+                return Some(rect);
+            }
+        }
+    }
+    None
+}
+
+/// Returns the lowest visible, non-cloaked, non-click-through top-level window sitting
+/// strictly ABOVE `hwnd_raw` in Z-order that overlaps `target_rect` by at least `16x16` px.
+///
+/// Because it walks `GW_HWNDPREV` starting from `hwnd_raw` upwards, the first matching
+/// window is directly above `hwnd_raw` — placing the WinFlow overlay strictly after this
+/// HWND keeps every upper occluding window (and its native Win11 shadow/corners) above
+/// the background minimize animation.
+///
+/// Walks only `GW_HWNDPREV` (windows above `hwnd_raw`), taking `< 0.02 ms` on unoccluded
+/// foreground windows so normal 180Hz DXGI zero-copy minimizes have zero overhead.
+pub fn find_lowest_occluding_upper_window(
+    hwnd_raw: isize,
+    target_rect: RectPx,
+    own_overlay_hwnd: HWND,
+) -> Option<HWND> {
+    if hwnd_raw == 0 || !target_rect.is_valid() {
+        return None;
+    }
+    let target = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if target.is_invalid() || !IsWindow(target).as_bool() {
+            return None;
+        }
+        let mut cur = GetWindow(target, GW_HWNDPREV).unwrap_or_default();
+        let mut steps = 0usize;
+        while !cur.is_invalid() && steps < 64 {
+            steps += 1;
+            let next = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+            if cur == own_overlay_hwnd
+                || !IsWindowVisible(cur).as_bool()
+                || IsIconic(cur).as_bool()
+                || is_ignored_occlusion_class(cur)
+            {
+                cur = next;
+                continue;
+            }
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                cur,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                cur = next;
+                continue;
+            }
+            let ex_style = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_LAYERED.0) != 0 {
+                if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+                    cur = next;
+                    continue;
+                }
+                let mut alpha: u8 = 255;
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                if GetLayeredWindowAttributes(cur, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                    && (flags.0 & LWA_ALPHA.0) != 0
+                    && alpha == 0
+                {
+                    cur = next;
+                    continue;
+                }
+            }
+            if let Some(upper_rect) = query_upper_window_rect(cur) {
+                if rects_overlap_significantly(target_rect, upper_rect) {
+                    return Some(cur);
+                }
+            }
+            cur = next;
+        }
+    }
+    None
+}
+
+/// Returns `true` when any visible, non-cloaked, non-click-through top-level window sits
+/// strictly ABOVE `hwnd_raw` in Z-order and overlaps `target_rect` by at least `16x16` px.
+pub fn is_window_occluded_by_upper(
+    hwnd_raw: isize,
+    target_rect: RectPx,
+    own_overlay_hwnd: HWND,
+) -> bool {
+    find_lowest_occluding_upper_window(hwnd_raw, target_rect, own_overlay_hwnd).is_some()
+}
+
+fn bgra_region_has_non_black_pixel(
+    buf: &[u8],
+    stride_px: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> bool {
+    if crop_w == 0 || crop_h == 0 || stride_px == 0 {
+        return false;
+    }
+    let stride = (stride_px as usize) * 4;
+    for gy in 1..=5u32 {
+        let ly = crop_y + (crop_h * gy) / 6;
+        for gx in 1..=5u32 {
+            let lx = crop_x + (crop_w * gx) / 6;
+            let idx = (ly as usize) * stride + (lx as usize) * 4;
+            if idx + 3 < buf.len()
+                && (buf[idx] != 0 || buf[idx + 1] != 0 || buf[idx + 2] != 0)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Capture ONLY `hwnd_raw` in isolation via `PrintWindow(PW_RENDERFULLCONTENT)` so upper
+/// overlapping windows (e.g. a floating Clash Verge window on top of T3 Code) are never
+/// baked into `hwnd_raw`'s Minimize/Restore animation texture.
+///
+/// Only invoked when [`is_window_occluded_by_upper`] returns `true`. Rejects all-black
+/// failed captures so callers fall back cleanly to any unoccluded cached snapshot.
+pub fn capture_window_isolated(
+    gpu: &GpuContext,
+    hwnd_raw: isize,
+    target_rect: RectPx,
+) -> Option<CapturedFrame> {
+    if hwnd_raw == 0 || !target_rect.is_valid() {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if hwnd.is_invalid()
+            || !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
+            return None;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return None;
+        }
+        let win_w = (wr.right - wr.left).max(0) as u32;
+        let win_h = (wr.bottom - wr.top).max(0) as u32;
+        if win_w < MIN_CROP_EDGE || win_h < MIN_CROP_EDGE || win_w > 16384 || win_h > 16384 {
+            return None;
+        }
+
+        // Intersect requested target_rect with both the monitor and the window's own rect.
+        let mon = gpu.monitor.rect;
+        let cl_l = target_rect.left.max(wr.left).max(mon.left);
+        let cl_t = target_rect.top.max(wr.top).max(mon.top);
+        let cl_r = target_rect.right.min(wr.right).min(mon.right);
+        let cl_b = target_rect.bottom.min(wr.bottom).min(mon.bottom);
+        let crop_w = (cl_r - cl_l).max(0) as u32;
+        let crop_h = (cl_b - cl_t).max(0) as u32;
+        if crop_w < MIN_CROP_EDGE || crop_h < MIN_CROP_EDGE {
+            return None;
+        }
+        let crop_x = (cl_l - wr.left).max(0) as u32;
+        let crop_y = (cl_t - wr.top).max(0) as u32;
+        let clamped_rect = RectPx::new(cl_l, cl_t, cl_r, cl_b);
+
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: win_w as i32,
+                biHeight: -(win_h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbitmap = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) if !bmp.is_invalid() && !bits.is_null() => bmp,
+            _ => {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                return None;
+            }
+        };
+
+        let old_obj = SelectObject(mem_dc, hbitmap);
+        let total_bytes = (win_w as usize)
+            .saturating_mul(win_h as usize)
+            .saturating_mul(4);
+        let buf = std::slice::from_raw_parts_mut(bits as *mut u8, total_bytes);
+        buf.fill(0);
+
+        let mut ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
+        let _ = GdiFlush();
+        if !ok || !bgra_region_has_non_black_pixel(buf, win_w, crop_x, crop_y, crop_w, crop_h) {
+            buf.fill(0);
+            ok = PrintWindow(hwnd, mem_dc, PW_DEFAULT).as_bool();
+            let _ = GdiFlush();
+        }
+
+        let frame = if ok
+            && bgra_region_has_non_black_pixel(buf, win_w, crop_x, crop_y, crop_w, crop_h)
+        {
+            // Tightly pack cropped region with opaque alpha (255) for WinFlow's premul shader.
+            let mut packed = vec![0u8; (crop_w as usize) * (crop_h as usize) * 4];
+            let src_stride = (win_w as usize) * 4;
+            let dst_stride = (crop_w as usize) * 4;
+            for row in 0..crop_h as usize {
+                let src_off = ((crop_y as usize) + row) * src_stride + (crop_x as usize) * 4;
+                let dst_off = row * dst_stride;
+                packed[dst_off..dst_off + dst_stride]
+                    .copy_from_slice(&buf[src_off..src_off + dst_stride]);
+                for px in packed[dst_off..dst_off + dst_stride].chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+
+            let mip_levels = compute_mip_levels(crop_w, crop_h);
+            let texture = create_captured_texture(gpu, crop_w, crop_h, mip_levels)
+                .ok()
+                .map(|tex| {
+                    gpu.context.UpdateSubresource(
+                        &tex,
+                        0,
+                        None,
+                        packed.as_ptr() as *const c_void,
+                        crop_w * 4,
+                        0,
+                    );
+                    tex
+                });
+
+            if let Some(tex) = texture {
+                if let Ok(srv) = create_srv(gpu, &tex) {
+                    if mip_levels > 1 {
+                        gpu.context.GenerateMips(&srv);
+                    }
+                    Some(CapturedFrame {
+                        hwnd: hwnd_raw,
+                        rect: clamped_rect,
+                        width: crop_w,
+                        height: crop_h,
+                        texture: tex,
+                        srv,
+                        captured_at: Instant::now(),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(hbitmap);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+
+        frame
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rects_overlap_significantly_requires_16px_in_both_axes() {
+        let base = RectPx::new(0, 0, 1000, 800);
+        assert!(rects_overlap_significantly(base, RectPx::new(200, 100, 700, 600)));
+        assert!(!rects_overlap_significantly(base, RectPx::new(990, 100, 1200, 600)));
+        assert!(!rects_overlap_significantly(base, RectPx::new(100, 790, 500, 900)));
+    }
+
+    #[test]
+    fn bgra_region_has_non_black_pixel_rejects_all_black_and_accepts_content() {
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        assert!(!bgra_region_has_non_black_pixel(&buf, 64, 0, 0, 64, 64));
+        // Paint center sample pixel non-black
+        let idx = (32 * 64 + 32) * 4;
+        buf[idx + 2] = 180;
+        assert!(bgra_region_has_non_black_pixel(&buf, 64, 0, 0, 64, 64));
     }
 }

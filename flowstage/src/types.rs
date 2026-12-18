@@ -291,6 +291,8 @@ pub enum InputEvent {
     PointerDown { x: f32, y: f32, button: MouseButton },
     PointerUp { x: f32, y: f32, button: MouseButton },
     MouseWheel { x: f32, y: f32, delta: i32 },
+    /// Left-click on a running application's taskbar icon while the overlay is open.
+    TaskbarAppClick { hwnd: HwndKey, is_minimized: bool },
 }
 
 /// Commands emitted by the system tray icon.
@@ -484,6 +486,8 @@ pub enum AnimatorAction {
     None,
     ActivateWindow(HwndKey),
     Hidden,
+    /// Overlay rollback exit finished and hid; immediately restore & activate `HwndKey`.
+    HiddenAndRestore(HwndKey),
 }
 
 /// Zero-allocation GPU texture lookup interface passed into `RenderPipeline::render_scene`.

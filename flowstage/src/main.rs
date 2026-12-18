@@ -9,6 +9,7 @@ mod icon_loader;
 mod input_hook;
 mod layout;
 mod render;
+mod taskbar;
 mod tray;
 mod types;
 mod window_enum;
@@ -27,6 +28,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use taskbar::TaskbarBridge;
 use tray::TrayIcon;
 use types::{
     AnimatorAction, AppId, GpuTexture, HwndKey, InputEvent, OverlayMode, RectPx, TextureProvider,
@@ -380,6 +382,8 @@ fn main() {
     };
 
     // Spawn dedicated high-responsiveness UI thread owning WH_KEYBOARD_LL + TrayIcon + WinEventHook.
+    let taskbar = TaskbarBridge::new();
+    let ui_taskbar_hit_map = taskbar.hit_map();
     let ui_overlay_active = Arc::clone(&overlay_active);
     let ui_enabled = Arc::clone(&enabled_flag);
     let ui_overlay_hwnd = Arc::clone(&overlay_hwnd_atomic);
@@ -396,6 +400,7 @@ fn main() {
                 ui_overlay_active,
                 ui_enabled,
                 ui_hotkeys,
+                ui_taskbar_hit_map,
             ) {
                 Ok(h) => Some(h),
                 Err(e) => {
@@ -580,6 +585,7 @@ fn main() {
                         &fg_app_rx,
                         &mut animator,
                         &overlay_active,
+                        &taskbar,
                         &ui_cmd_tx,
                         ui_wakeup_raw,
                         &mut frame_period,
@@ -609,6 +615,7 @@ fn main() {
                         &mut icons,
                         &mut animator,
                         &overlay_active,
+                        &taskbar,
                         &ui_cmd_tx,
                         ui_wakeup_raw,
                         &mut frame_period,
@@ -768,6 +775,7 @@ fn main() {
                         &fg_app_rx,
                         &mut animator,
                         &overlay_active,
+                        &taskbar,
                         &ui_cmd_tx,
                         ui_wakeup_raw,
                         &mut frame_period,
@@ -799,6 +807,7 @@ fn main() {
                         &mut icons,
                         &mut animator,
                         &overlay_active,
+                        &taskbar,
                         &ui_cmd_tx,
                         ui_wakeup_raw,
                         &mut frame_period,
@@ -829,6 +838,7 @@ fn main() {
                             &gpu,
                             &mut overlay,
                             &capture,
+                            &taskbar,
                             &overlay_active,
                         );
                         needs_redraw = animator.is_visible();
@@ -961,7 +971,8 @@ fn main() {
         last_tick = now;
 
         let (scene, action) = animator.tick(dt_sec, now);
-        let already_hidden_by_action = matches!(action, AnimatorAction::Hidden);
+        let already_hidden_by_action =
+            matches!(action, AnimatorAction::Hidden | AnimatorAction::HiddenAndRestore(_));
         handle_animator_action(
             action,
             animator.is_visible(),
@@ -970,6 +981,7 @@ fn main() {
             &gpu,
             &mut overlay,
             &capture,
+            &taskbar,
             &overlay_active,
         );
 
@@ -995,6 +1007,7 @@ fn main() {
                 overlay.set_interactive(false);
                 overlay_active.store(false, Ordering::Release);
                 capture.cancel_pending_async_captures();
+                taskbar.clear_targets();
                 let _ = overlay.clear_and_present_transparent(&gpu);
             }
             needs_redraw = false;
@@ -1269,6 +1282,7 @@ fn open_session_alt_tab(
     fg_app_rx: &Receiver<(AppId, Instant)>,
     animator: &mut Animator,
     overlay_active: &Arc<AtomicBool>,
+    taskbar: &TaskbarBridge,
     ui_cmd_tx: &Sender<UiThreadCommand>,
     ui_wakeup_raw: isize,
     frame_period: &mut Duration,
@@ -1295,6 +1309,7 @@ fn open_session_alt_tab(
     }
 
     let (ordered_groups, fg_app, prev_app) = app_order.stabilize(groups);
+    taskbar.request_refresh_with_groups(ordered_groups.clone());
 
     let valid_hwnds: Vec<HwndKey> = ordered_groups
         .iter()
@@ -1348,6 +1363,7 @@ fn open_session_mission_control(
     icons: &mut IconLoader,
     animator: &mut Animator,
     overlay_active: &Arc<AtomicBool>,
+    taskbar: &TaskbarBridge,
     ui_cmd_tx: &Sender<UiThreadCommand>,
     ui_wakeup_raw: isize,
     frame_period: &mut Duration,
@@ -1369,11 +1385,13 @@ fn open_session_mission_control(
         .iter()
         .flat_map(|g| g.windows.iter().map(|w| w.hwnd))
         .collect();
+    let taskbar_groups = raw_groups.clone();
 
     let groups = filter_non_minimized_groups(raw_groups);
     if groups.is_empty() {
         return;
     }
+    taskbar.request_refresh_with_groups(taskbar_groups);
 
     let open_hwnds: Vec<HwndKey> = groups
         .iter()
@@ -1427,6 +1445,7 @@ fn handle_animator_action(
     gpu: &GpuContext,
     overlay: &mut OverlayWindow,
     capture: &CaptureManager,
+    taskbar: &TaskbarBridge,
     overlay_active: &Arc<AtomicBool>,
 ) {
     match action {
@@ -1444,6 +1463,7 @@ fn handle_animator_action(
                 overlay.set_interactive(false);
                 overlay_active.store(false, Ordering::Release);
                 capture.cancel_pending_async_captures();
+                taskbar.clear_targets();
                 let _ = window_enum::activate_window(hwnd);
                 let _ = overlay.clear_and_present_transparent(gpu);
             } else {
@@ -1455,7 +1475,24 @@ fn handle_animator_action(
             overlay.set_interactive(false);
             overlay_active.store(false, Ordering::Release);
             capture.cancel_pending_async_captures();
+            taskbar.clear_targets();
             let _ = overlay.clear_and_present_transparent(gpu);
+        }
+        AnimatorAction::HiddenAndRestore(hwnd) => {
+            if let Some(app_id) = groups
+                .iter()
+                .find(|g| g.windows.iter().any(|w| w.hwnd == hwnd))
+                .map(|g| g.app_id.clone())
+            {
+                app_order.record_activation(app_id, Instant::now());
+            }
+            overlay.set_pointer_cursor(false);
+            overlay.set_interactive(false);
+            overlay_active.store(false, Ordering::Release);
+            capture.cancel_pending_async_captures();
+            taskbar.clear_targets();
+            let _ = overlay.clear_and_present_transparent(gpu);
+            let _ = window_enum::activate_window(hwnd);
         }
     }
 }

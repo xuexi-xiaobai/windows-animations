@@ -19,7 +19,8 @@ use crate::config::AppConfig;
 use crate::gpu::GpuContext;
 use crate::render::overlay::{
     compute_overlay_rect, create_overlay_hwnd, hide_overlay, restore_taskbar_topmost_if_demoted,
-    show_overlay_below_taskbar, sync_overlay_bounds, DirectCompOverlay, DwmTimingSnapshot,
+    show_overlay_below_taskbar, show_overlay_below_window, sync_overlay_bounds, DirectCompOverlay,
+    DwmTimingSnapshot,
 };
 use crate::render::pipeline::RenderPipeline;
 use crate::taskbar::TaskbarLocator;
@@ -114,6 +115,7 @@ struct UiContext {
     overlay_hwnd: HWND,
     overlay_rect: RectPx,
     overlay_visible: bool,
+    overlay_below_hwnd: Option<HWND>,
     overlay_gen: Arc<AtomicU64>,
     shutdown_event: HANDLE,
 }
@@ -122,11 +124,29 @@ thread_local! {
     static UI_CTX: RefCell<Option<UiContext>> = const { RefCell::new(None) };
 }
 
-/// Show the overlay window (strictly below `Shell_TrayWnd`) on the UI thread
-/// before sending an animation command, bumping `overlay_gen` and posting
-/// `AppCommand::OverlayShown(gen)` on the FIFO channel so a stale idle-hide
-/// message from the GPU thread can never hide an overlay needed by a new burst.
-pub(crate) fn show_overlay_for_animation() {
+/// Returns the UI thread's own overlay HWND (or invalid HWND if unavailable).
+pub(crate) fn current_overlay_hwnd() -> HWND {
+    UI_CTX.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|ctx| ctx.overlay_hwnd))
+            .unwrap_or_default()
+    })
+}
+
+/// Show the overlay window on the UI thread before sending an animation command,
+/// optionally positioned strictly below `below_hwnd` (so a background window animates
+/// behind foreground overlapping windows).
+///
+/// Bumps `overlay_gen` and posts `AppCommand::OverlayShown(gen)` on the FIFO channel
+/// so a stale idle-hide message from the GPU thread can never hide an active burst.
+pub(crate) fn show_overlay_for_animation_below(below_hwnd: Option<HWND>) {
+    enum OverlayShowPlan {
+        NoChange,
+        BelowTaskbar,
+        BelowWindow(HWND),
+    }
+
     let action = UI_CTX.with(|cell| {
         let Ok(mut borrow) = cell.try_borrow_mut() else {
             return None;
@@ -142,23 +162,48 @@ pub(crate) fn show_overlay_for_animation() {
             return None;
         }
         let gen_id = ctx.overlay_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let need_show = !ctx.overlay_visible;
-        ctx.overlay_visible = true;
-        Some((
-            ctx.overlay_hwnd,
-            ctx.overlay_rect,
-            need_show,
-            gen_id,
-            ctx.tx.clone(),
-        ))
+        let plan = if !ctx.overlay_visible {
+            ctx.overlay_visible = true;
+            ctx.overlay_below_hwnd = below_hwnd;
+            match below_hwnd {
+                Some(upper) => OverlayShowPlan::BelowWindow(upper),
+                None => OverlayShowPlan::BelowTaskbar,
+            }
+        } else {
+            match (ctx.overlay_below_hwnd, below_hwnd) {
+                // Foreground animation arrived while overlay was demoted for a background
+                // window: promote immediately back to topmost-below-taskbar.
+                (Some(_), None) => {
+                    ctx.overlay_below_hwnd = None;
+                    OverlayShowPlan::BelowTaskbar
+                }
+                // Another background window with a different upper occluder.
+                (Some(prev), Some(next)) if prev != next => {
+                    ctx.overlay_below_hwnd = Some(next);
+                    OverlayShowPlan::BelowWindow(next)
+                }
+                // Already visible at the right band (or already topmost for an active
+                // foreground animation — do not demote beneath a foreground burst).
+                _ => OverlayShowPlan::NoChange,
+            }
+        };
+        Some((ctx.overlay_hwnd, ctx.overlay_rect, plan, gen_id, ctx.tx.clone()))
     });
 
-    if let Some((hwnd, rect, need_show, gen_id, tx)) = action {
-        if need_show {
-            show_overlay_below_taskbar(hwnd, rect);
+    if let Some((hwnd, rect, plan, gen_id, tx)) = action {
+        match plan {
+            OverlayShowPlan::NoChange => {}
+            OverlayShowPlan::BelowTaskbar => show_overlay_below_taskbar(hwnd, rect),
+            OverlayShowPlan::BelowWindow(upper) => show_overlay_below_window(hwnd, rect, upper),
         }
         let _ = tx.send(AppCommand::OverlayShown(gen_id));
     }
+}
+
+/// Show the overlay window (strictly below `Shell_TrayWnd`) on the UI thread
+/// before sending an animation command.
+pub(crate) fn show_overlay_for_animation() {
+    show_overlay_for_animation_below(None);
 }
 
 fn hide_overlay_on_ui_thread() {
@@ -168,6 +213,7 @@ fn hide_overlay_on_ui_thread() {
         };
         let ctx = borrow.as_mut()?;
         ctx.overlay_gen.fetch_add(1, Ordering::SeqCst);
+        ctx.overlay_below_hwnd = None;
         if ctx.overlay_visible {
             ctx.overlay_visible = false;
             Some(ctx.overlay_hwnd)
@@ -426,6 +472,7 @@ unsafe extern "system" fn tray_wndproc(
                 let ctx = borrow.as_mut()?;
                 if target_gen == ctx.overlay_gen.load(Ordering::SeqCst) && ctx.overlay_visible {
                     ctx.overlay_visible = false;
+                    ctx.overlay_below_hwnd = None;
                     Some(ctx.overlay_hwnd)
                 } else {
                     None
@@ -2626,11 +2673,45 @@ fn process_command(
                 cap.ensure_ready(gpu);
             }
         }
-        AppCommand::PreHoldFrame { hwnd, rect, ack } => {
+        AppCommand::CaptureIsolatedSnapshot { hwnd, rect } => {
+            if !animator.is_empty()
+                || !active_holds.is_empty()
+                || window_cloak::is_concealed(hwnd)
+                || window_cloak::is_window_cloaked(hwnd)
+                || window_cloak::is_recently_revealed(hwnd, Duration::from_millis(120))
+                || is_hwnd_iconic(hwnd)
+            {
+                return true;
+            }
+            let visible_rect = clamp_rect_to_monitor(rect, gpu.monitor.rect);
+            if let Some(frame) =
+                capture::dxgi_dup::capture_window_isolated(gpu, hwnd, visible_rect)
+            {
+                cache.insert(frame);
+            }
+        }
+        AppCommand::PreHoldFrame {
+            hwnd,
+            rect,
+            allow_occluded,
+            ack,
+        } => {
+            let visible_rect = clamp_rect_to_monitor(rect, gpu.monitor.rect);
+            let occluded =
+                capture::dxgi_dup::is_window_occluded_by_upper(hwnd, visible_rect, overlay_hwnd);
+            if occluded && !allow_occluded {
+                // Never draw a static hold of a background window on top of an overlapping
+                // foreground window (e.g. Clash Verge sitting in front of T3 Code), and never
+                // capture the upper window into the background window's snapshot cache.
+                let _ = ack.send(());
+                return true;
+            }
             if let Some(ov) = overlay.as_mut() {
                 let _ = ov.ensure_full_size(gpu);
             }
             let pre_hold_start = Instant::now();
+            let recently_revealed =
+                window_cloak::is_recently_revealed(hwnd, Duration::from_millis(120));
             let (held, used_cache, elapsed_ms) = handle_pre_hold_frame(
                 hwnd,
                 rect,
@@ -2645,6 +2726,16 @@ fn process_command(
                 surface_state,
                 rendered_this_iter,
                 |target_hwnd, target_rect| {
+                    if recently_revealed {
+                        return None;
+                    }
+                    if occluded {
+                        return capture::dxgi_dup::capture_window_isolated(
+                            gpu,
+                            target_hwnd,
+                            clamp_rect_to_monitor(target_rect, gpu.monitor.rect),
+                        );
+                    }
                     if capturer.is_none() {
                         *capturer = DesktopCapturer::new(gpu).ok();
                     }
@@ -2803,11 +2894,19 @@ fn process_command(
             surface_state.mark_all_clean();
         }
         AppCommand::RefreshSnapshot { hwnd, rect } => {
-            // Never contend with active animations or holds on the GPU thread.
+            // Never contend with active animations or holds on the GPU thread, never capture a
+            // cloaked/just-revealed window before it finishes repainting, and never overwrite a
+            // clean cached snapshot with a desktop crop polluted by an overlapping upper window.
             if !animator.is_empty()
                 || !active_holds.is_empty()
                 || window_cloak::is_concealed(hwnd)
                 || window_cloak::is_window_cloaked(hwnd)
+                || window_cloak::is_recently_revealed(hwnd, Duration::from_millis(120))
+                || capture::dxgi_dup::is_window_occluded_by_upper(
+                    hwnd,
+                    clamp_rect_to_monitor(rect, gpu.monitor.rect),
+                    overlay_hwnd,
+                )
             {
                 return true;
             }
@@ -2864,43 +2963,88 @@ fn process_command(
 
             // Never capture the desktop underneath a window that is still concealed or stuck
             // at LWA_ALPHA == 0, otherwise we would capture other windows sitting behind it!
-            let is_still_concealed =
-                window_cloak::is_concealed(hwnd) || window_cloak::is_window_cloaked(hwnd);
+            let is_still_concealed = window_cloak::is_concealed(hwnd)
+                || window_cloak::is_window_cloaked(hwnd)
+                || window_cloak::is_reveal_in_flight(hwnd);
+            let occluded_by_upper = !is_still_concealed
+                && capture::dxgi_dup::is_window_occluded_by_upper(
+                    hwnd,
+                    visible_rect,
+                    overlay_hwnd,
+                );
 
-            // Priority: 1. Exact Pre-Hold frame already on screen -> 2. Hot VRAM cache -> 3. Fresh capture.
+            // Priority:
+            // - Occluded behind another visible window (e.g. Clash Verge above T3 Code):
+            //   1. Exact isolated Pre-Hold frame (captured behind upper window before minimize)
+            //   2. Isolated PrintWindow(PW_RENDERFULLCONTENT) of ONLY `hwnd` (if still non-iconic)
+            //   3. Clean VRAM cache.
+            //   (Never crop the flat desktop, which would bake the upper window into `hwnd`!)
+            // - Unoccluded normal window:
+            //   1. Exact Pre-Hold frame -> 2. Hot VRAM cache -> 3. Zero-copy DXGI desktop crop.
             let mut frame_source = "none";
-            let frame = held_frame
-                .map(|f| {
-                    frame_source = "pre_hold";
-                    f
-                })
-                .or_else(|| {
-                    cache
-                        .get(hwnd)
-                        .filter(|f| {
-                            (f.rect.width() - visible_rect.width()).abs() <= 64
-                                && (f.rect.height() - visible_rect.height()).abs() <= 64
-                        })
-                        .map(|f| {
-                            frame_source = "cache";
-                            f
-                        })
-                })
-                .or_else(|| {
-                    if is_still_concealed {
-                        return None;
-                    }
-                    if capturer.is_none() {
-                        *capturer = DesktopCapturer::new(gpu).ok();
-                    }
-                    capturer
-                        .as_mut()
-                        .and_then(|cap| cap.capture_window(gpu, hwnd, rect))
-                        .map(|f| {
-                            frame_source = "capture";
-                            f
-                        })
-                });
+            let frame = if occluded_by_upper {
+                held_frame
+                    .map(|f| {
+                        frame_source = "pre_hold_isolated";
+                        f
+                    })
+                    .or_else(|| {
+                        if is_hwnd_iconic(hwnd) {
+                            return None;
+                        }
+                        capture::dxgi_dup::capture_window_isolated(gpu, hwnd, visible_rect).map(
+                            |f| {
+                                frame_source = "isolated_pw";
+                                f
+                            },
+                        )
+                    })
+                    .or_else(|| {
+                        cache
+                            .get(hwnd)
+                            .filter(|f| {
+                                (f.rect.width() - visible_rect.width()).abs() <= 64
+                                    && (f.rect.height() - visible_rect.height()).abs() <= 64
+                            })
+                            .map(|f| {
+                                frame_source = "cache";
+                                f
+                            })
+                    })
+            } else {
+                held_frame
+                    .map(|f| {
+                        frame_source = "pre_hold";
+                        f
+                    })
+                    .or_else(|| {
+                        cache
+                            .get(hwnd)
+                            .filter(|f| {
+                                (f.rect.width() - visible_rect.width()).abs() <= 64
+                                    && (f.rect.height() - visible_rect.height()).abs() <= 64
+                            })
+                            .map(|f| {
+                                frame_source = "cache";
+                                f
+                            })
+                    })
+                    .or_else(|| {
+                        if is_still_concealed {
+                            return None;
+                        }
+                        if capturer.is_none() {
+                            *capturer = DesktopCapturer::new(gpu).ok();
+                        }
+                        capturer
+                            .as_mut()
+                            .and_then(|cap| cap.capture_window(gpu, hwnd, rect))
+                            .map(|f| {
+                                frame_source = "capture";
+                                f
+                            })
+                    })
+            };
 
             if let Some(frame) = frame {
                 let draw_rect = frame.rect;
@@ -3224,6 +3368,7 @@ fn main() {
             overlay_hwnd,
             overlay_rect,
             overlay_visible: false,
+            overlay_below_hwnd: None,
             overlay_gen,
             shutdown_event,
         });

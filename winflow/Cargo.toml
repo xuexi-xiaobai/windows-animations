@@ -1,6 +1,6 @@
 [package]
 name = "winflow"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Lightweight, zero-injection, pure-GPU Windows 11 window animation engine"
 
