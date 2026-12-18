@@ -153,7 +153,7 @@ impl RectF {
 }
 
 /// Primary monitor geometry, DPI scale, and refresh rate.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonitorInfo {
     pub rect: RectPx,
     pub work_rect: RectPx,
@@ -291,6 +291,8 @@ pub enum InputEvent {
     PointerDown { x: f32, y: f32, button: MouseButton },
     PointerUp { x: f32, y: f32, button: MouseButton },
     MouseWheel { x: f32, y: f32, delta: i32 },
+    /// Left-click on a running application's taskbar icon while the overlay is open.
+    TaskbarAppClick { hwnd: HwndKey, is_minimized: bool },
 }
 
 /// Commands emitted by the system tray icon.
@@ -302,6 +304,7 @@ pub enum TrayCommand {
     ToggleAutoStart,
     RestartAsAdmin,
     ReloadConfig,
+    WorkAreaMaybeChanged,
     Exit,
 }
 
@@ -425,6 +428,11 @@ pub struct RenderScene {
     pub window_cards: Vec<WindowCardPose>,
     pub group_badges: Vec<GroupBadgePose>,
     pub is_animating: bool,
+    /// True only during full-screen Mission Control enter/exit layout flight where a half-res
+    /// hardware-scaled DComp motion surface is visually imperceptible; false during settled hover
+    /// highlights, title pill fades, dwell timers, and stack expand/collapse so stationary windows
+    /// stay razor-sharp at native monitor resolution.
+    pub allow_half_res_motion: bool,
     pub should_be_visible: bool,
 }
 
@@ -442,6 +450,7 @@ impl Default for RenderScene {
             window_cards: Vec::new(),
             group_badges: Vec::new(),
             is_animating: false,
+            allow_half_res_motion: false,
             should_be_visible: false,
         }
     }
@@ -477,6 +486,8 @@ pub enum AnimatorAction {
     None,
     ActivateWindow(HwndKey),
     Hidden,
+    /// Overlay rollback exit finished and hid; immediately restore & activate `HwndKey`.
+    HiddenAndRestore(HwndKey),
 }
 
 /// Zero-allocation GPU texture lookup interface passed into `RenderPipeline::render_scene`.
@@ -486,6 +497,11 @@ pub trait TextureProvider {
     /// window smoothly reveals the desktop wallpaper instead of a blurred copy of the active app).
     fn wallpaper(&self) -> Option<&GpuTexture> {
         self.backdrop()
+    }
+    /// Monotonic generation incremented whenever the active backdrop/wallpaper texture
+    /// is replaced or updated in place, allowing blur targets to skip redundant passes.
+    fn backdrop_generation(&self) -> u64 {
+        0
     }
     fn window_texture(&self, hwnd: HwndKey) -> Option<&GpuTexture>;
     fn app_icon(&self, app_id: &AppId) -> Option<&GpuTexture>;

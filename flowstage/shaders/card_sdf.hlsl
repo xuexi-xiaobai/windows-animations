@@ -50,31 +50,34 @@ float sampleSil(float2 px, float2 rect_pos, float2 rect_size, float2 half_size, 
     return box_mask * saturate(card_tex.SampleLevel(linear_clamp, saturate(uv), 0.0).a);
 }
 
-float4 sampleCardCrisp(float2 uv) {
-    float tw, th;
-    card_tex.GetDimensions(tw, th);
+float4 sampleCardCrisp(float2 uv, float2 dx, float2 dy, out float2 tex_dims) {
+    float tw, th, levels;
+    card_tex.GetDimensions(0, tw, th, levels);
+    tex_dims = float2(tw, th);
     float2 half_tex = float2(0.5 / max(tw, 1.0), 0.5 / max(th, 1.0));
     float2 uv_min = half_tex;
     float2 uv_max = float2(1.0, 1.0) - half_tex;
-    float2 dx = ddx(uv);
-    float2 dy = ddy(uv);
-    float footprint = max(length(dx * float2(tw, th)), length(dy * float2(tw, th)));
+    if (levels > 1.5) {
+        return card_tex.SampleGrad(linear_clamp, clamp(uv, uv_min, uv_max), dx, dy);
+    }
+    float footprint = max(length(dx * tex_dims), length(dy * tex_dims));
     if (footprint > 1.25) {
         // 4-tap rotated/subpixel supersampling eliminates text shimmer & blur on downscaled cards
-        float4 s0 = card_tex.Sample(linear_clamp, clamp(uv + (-0.25 * dx - 0.25 * dy), uv_min, uv_max));
-        float4 s1 = card_tex.Sample(linear_clamp, clamp(uv + ( 0.25 * dx - 0.25 * dy), uv_min, uv_max));
-        float4 s2 = card_tex.Sample(linear_clamp, clamp(uv + (-0.25 * dx + 0.25 * dy), uv_min, uv_max));
-        float4 s3 = card_tex.Sample(linear_clamp, clamp(uv + ( 0.25 * dx + 0.25 * dy), uv_min, uv_max));
+        float4 s0 = card_tex.SampleGrad(linear_clamp, clamp(uv + (-0.25 * dx - 0.25 * dy), uv_min, uv_max), dx, dy);
+        float4 s1 = card_tex.SampleGrad(linear_clamp, clamp(uv + ( 0.25 * dx - 0.25 * dy), uv_min, uv_max), dx, dy);
+        float4 s2 = card_tex.SampleGrad(linear_clamp, clamp(uv + (-0.25 * dx + 0.25 * dy), uv_min, uv_max), dx, dy);
+        float4 s3 = card_tex.SampleGrad(linear_clamp, clamp(uv + ( 0.25 * dx + 0.25 * dy), uv_min, uv_max), dx, dy);
         return (s0 + s1 + s2 + s3) * 0.25;
     }
-    return card_tex.Sample(linear_clamp, clamp(uv, uv_min, uv_max));
+    return card_tex.SampleGrad(linear_clamp, clamp(uv, uv_min, uv_max), dx, dy);
 }
 
-float3 sampleCardOpaqueSanitized(float2 uv) {
-    float3 c = sampleCardCrisp(uv).rgb;
-    float tw, th;
-    card_tex.GetDimensions(tw, th);
-    float2 px_coord = saturate(uv) * float2(tw, th);
+float3 sampleCardOpaqueSanitized(float2 uv, float2 dx, float2 dy) {
+    float2 tex_dims;
+    float3 c = sampleCardCrisp(uv, dx, dy, tex_dims).rgb;
+    float tw = tex_dims.x;
+    float th = tex_dims.y;
+    float2 px_coord = saturate(uv) * tex_dims;
     float dist_x = min(px_coord.x, tw - px_coord.x);
     float dist_y = min(px_coord.y, th - px_coord.y);
     float edge_dist = min(dist_x, dist_y);
@@ -83,7 +86,7 @@ float3 sampleCardOpaqueSanitized(float2 uv) {
             clamp(uv.x, 3.5 / tw, 1.0 - 3.5 / tw),
             clamp(uv.y, 3.5 / th, 1.0 - 3.5 / th)
         );
-        float3 c_in = card_tex.Sample(linear_clamp, inset_uv).rgb;
+        float3 c_in = card_tex.SampleGrad(linear_clamp, inset_uv, dx, dy).rgb;
         float luma_c = dot(c, float3(0.2126, 0.7152, 0.0722));
         float luma_in = dot(c_in, float3(0.2126, 0.7152, 0.0722));
         float drop = luma_in - luma_c;
@@ -101,7 +104,14 @@ VSOut VSCard(uint id : SV_VertexID) {
     float sc = (shadow_scale > 0.01) ? clamp(shadow_scale, 0.25, 1.0) : 1.0;
     float dpi = (dpi_scale > 0.25) ? dpi_scale : 1.0;
     float px_scale = sc * dpi;
-    float margin = max((64.0 + elev * 14.0) * px_scale, 32.0) + hl * 14.0;
+    float margin;
+    if (shadow_strength <= 0.001 && hl <= 0.005) {
+        margin = 2.0;
+    } else if (shadow_strength <= 0.001) {
+        margin = 16.0 * dpi + hl * 14.0;
+    } else {
+        margin = max((64.0 + elev * 14.0) * px_scale, 32.0) + hl * 14.0;
+    }
 
     float2 c = kCorners[id];
     float2 exp_min = rect_px.xy - margin;
@@ -127,50 +137,67 @@ float4 PSCard(VSOut i) : SV_Target {
 
     float d = sdRoundedBox(p, half_size, r);
     float card_mask = 1.0 - smoothstep(-0.6, 0.6, d);
+    // Compute UV derivatives in uniform control flow so SampleGrad inside `card_mask > 0.001`
+    // selects deterministic mip levels on edge quads and lets FXC truly skip outer-margin fetches.
+    float2 uv_dx = ddx(i.uv);
+    float2 uv_dy = ddy(i.uv);
 
     float sc = (shadow_scale > 0.01) ? clamp(shadow_scale, 0.25, 1.0) : 1.0;
     float dpi = (dpi_scale > 0.25) ? dpi_scale : 1.0;
     float px_scale = sc * dpi;
 
-    // Calibrated Windows 11 DWM ThemeShadow (active desktop: y=12dp, sigma=17dp, inset=3dp;
-    // ambient: y=2dp, sigma=5dp), smoothly scaling with live window size (sc) & elevation (elev).
-    float key_y = (12.0 + elev * 2.0) * px_scale;
-    float key_sigma = (17.0 + elev * 3.0) * px_scale;
-    float key_inset = 3.0 * px_scale;
-    float2 key_half = max(half_size - key_inset, float2(1.0, 1.0));
-    float key_r = max(r - key_inset * 0.5, 0.0);
-    float d_key = sdRoundedBox(p - float2(0.0, key_y), key_half, key_r);
-    float key_a = gaussianCdfCompl(d_key, key_sigma);
+    float shadow_alpha = 0.0;
+    float key_y = 0.0;
+    float d_key = 0.0;
+    bool compute_shadow = shadow_strength > 0.001 && (card_mask < 0.999 || (has_texture > 0.5 && use_tex_alpha > 0.5));
+    if (compute_shadow) {
+        // Calibrated Windows 11 DWM ThemeShadow (active desktop: y=12dp, sigma=17dp, inset=3dp;
+        // ambient: y=2dp, sigma=5dp), smoothly scaling with live window size (sc) & elevation (elev).
+        key_y = (12.0 + elev * 2.0) * px_scale;
+        float key_sigma = (17.0 + elev * 3.0) * px_scale;
+        float key_inset = 3.0 * px_scale;
+        float2 key_half = max(half_size - key_inset, float2(1.0, 1.0));
+        float key_r = max(r - key_inset * 0.5, 0.0);
+        d_key = sdRoundedBox(p - float2(0.0, key_y), key_half, key_r);
+        float key_a = gaussianCdfCompl(d_key, key_sigma);
 
-    float amb_y = 2.0 * px_scale;
-    float amb_sigma = (5.0 + elev * 1.0) * px_scale;
-    float d_amb = sdRoundedBox(p - float2(0.0, amb_y), half_size, r);
-    float amb_a = gaussianCdfCompl(d_amb, amb_sigma);
+        float amb_y = 2.0 * px_scale;
+        float amb_sigma = (5.0 + elev * 1.0) * px_scale;
+        float d_amb = sdRoundedBox(p - float2(0.0, amb_y), half_size, r);
+        float amb_a = gaussianCdfCompl(d_amb, amb_sigma);
 
-    float shadow_alpha = saturate(shadow_strength) * (0.28 * key_a + 0.14 * amb_a);
+        shadow_alpha = saturate(shadow_strength) * (0.28 * key_a + 0.14 * amb_a);
+    }
 
     float hl = saturate(highlight);
     float a = saturate(alpha);
 
     if (has_texture > 0.5 && use_tex_alpha > 0.5) {
         float2 size_safe = max(rect_px.zw, float2(1.0, 1.0));
-        float4 tex = sampleCardCrisp(i.uv);
+        float4 tex = float4(0.0, 0.0, 0.0, 0.0);
+        if (card_mask > 0.001) {
+            float2 tex_dims;
+            tex = sampleCardCrisp(i.uv, uv_dx, uv_dy, tex_dims);
+        }
         float tex_a = saturate(tex.a);
         float3 straight_rgb = (tex_a > 0.004) ? saturate(tex.rgb / tex_a) : float3(0.0, 0.0, 0.0);
         float sil_mask = card_mask * tex_a;
         float3 card_rgb = lerp(straight_rgb, straight_rgb * 0.65, saturate(dim));
 
         // Silhouette-aware soft drop shadow matching irregular/custom contours
-        float2 sh_uv = (i.px - float2(0.0, key_y) - rect_px.xy) / size_safe;
-        float2 sh_step = ((3.5 + elev * 2.5) * px_scale) / size_safe;
-        float sh_a0 = card_tex.Sample(linear_clamp, saturate(sh_uv)).a;
-        float sh_a1 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2( sh_step.x,  sh_step.y))).a;
-        float sh_a2 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2(-sh_step.x,  sh_step.y))).a;
-        float sh_a3 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2( sh_step.x, -sh_step.y))).a;
-        float sh_a4 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2(-sh_step.x, -sh_step.y))).a;
-        float sh_sil = saturate(sh_a0 * 0.36 + (sh_a1 + sh_a2 + sh_a3 + sh_a4) * 0.16);
-        float sh_gate = (d_key <= 2.0) ? sh_sil : (sh_sil * saturate(1.0 - (d_key - 2.0) / max((18.0 + elev * 8.0) * px_scale, 4.0)));
-        float sil_shadow = shadow_alpha * sh_gate;
+        float sil_shadow = 0.0;
+        if (shadow_strength > 0.001) {
+            float2 sh_uv = (i.px - float2(0.0, key_y) - rect_px.xy) / size_safe;
+            float2 sh_step = ((3.5 + elev * 2.5) * px_scale) / size_safe;
+            float sh_a0 = card_tex.Sample(linear_clamp, saturate(sh_uv)).a;
+            float sh_a1 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2( sh_step.x,  sh_step.y))).a;
+            float sh_a2 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2(-sh_step.x,  sh_step.y))).a;
+            float sh_a3 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2( sh_step.x, -sh_step.y))).a;
+            float sh_a4 = card_tex.Sample(linear_clamp, saturate(sh_uv + float2(-sh_step.x, -sh_step.y))).a;
+            float sh_sil = saturate(sh_a0 * 0.36 + (sh_a1 + sh_a2 + sh_a3 + sh_a4) * 0.16);
+            float sh_gate = (d_key <= 2.0) ? sh_sil : (sh_sil * saturate(1.0 - (d_key - 2.0) / max((18.0 + elev * 8.0) * px_scale, 4.0)));
+            sil_shadow = shadow_alpha * sh_gate;
+        }
 
         float3 out_rgb = float3(0.0, 0.0, 0.0);
         float out_a = sil_shadow;
@@ -222,26 +249,29 @@ float4 PSCard(VSOut i) : SV_Target {
         return float4(out_rgb * a, out_a * a);
     }
 
-    // Card interior (force window texture alpha = 1.0 for opaque / rounded Win11 windows)
-    float3 card_rgb;
-    if (has_texture > 0.5) {
-        card_rgb = sampleCardOpaqueSanitized(i.uv);
-        card_rgb = lerp(card_rgb, card_rgb * 0.65, saturate(dim));
-    } else {
-        float grad = saturate(i.uv.y);
-        float3 top_col = float3(0.165, 0.185, 0.235);
-        float3 bot_col = float3(0.100, 0.115, 0.155);
-        card_rgb = lerp(top_col, bot_col, grad);
-        float2 centered = i.uv - 0.5;
-        float radial = 1.0 - saturate(dot(centered, centered) * 1.4);
-        card_rgb += radial * 0.025;
-        card_rgb = lerp(card_rgb, card_rgb * 0.72, saturate(dim));
-    }
+    // Card interior (force window texture alpha = 1.0 for opaque / rounded Win11 windows).
+    // Skip texture fetches completely in the outer shadow/glow margin where card_mask == 0.
+    float3 card_rgb = float3(0.0, 0.0, 0.0);
+    if (card_mask > 0.001) {
+        if (has_texture > 0.5) {
+            card_rgb = sampleCardOpaqueSanitized(i.uv, uv_dx, uv_dy);
+            card_rgb = lerp(card_rgb, card_rgb * 0.65, saturate(dim));
+        } else {
+            float grad = saturate(i.uv.y);
+            float3 top_col = float3(0.165, 0.185, 0.235);
+            float3 bot_col = float3(0.100, 0.115, 0.155);
+            card_rgb = lerp(top_col, bot_col, grad);
+            float2 centered = i.uv - 0.5;
+            float radial = 1.0 - saturate(dot(centered, centered) * 1.4);
+            card_rgb += radial * 0.025;
+            card_rgb = lerp(card_rgb, card_rgb * 0.72, saturate(dim));
+        }
 
-    // Subtle 1px inner glass rim (gated by elevation so 100% scale handoff has zero rim pop)
-    float inner_rim = smoothstep(-1.5, -0.5, d) * (1.0 - smoothstep(-0.2, 0.6, d));
-    float rim_strength = lerp(0.22, 0.10, saturate(i.uv.y)) * saturate(elev * 1.5);
-    card_rgb = lerp(card_rgb, float3(1.0, 1.0, 1.0), inner_rim * rim_strength);
+        // Subtle 1px inner glass rim (gated by elevation so 100% scale handoff has zero rim pop)
+        float inner_rim = smoothstep(-1.5, -0.5, d) * (1.0 - smoothstep(-0.2, 0.6, d));
+        float rim_strength = lerp(0.22, 0.10, saturate(i.uv.y)) * saturate(elev * 1.5);
+        card_rgb = lerp(card_rgb, float3(1.0, 1.0, 1.0), inner_rim * rim_strength);
+    }
 
     // Premultiplied compositing: shadow -> outer selection glow -> card -> crisp solid selection border
     float3 out_rgb = float3(0.0, 0.0, 0.0);
@@ -267,4 +297,42 @@ float4 PSCard(VSOut i) : SV_Target {
     }
 
     return float4(out_rgb * a, out_a * a);
+}
+
+// Fast Early-Z opaque interior pass for cards strictly inside their rounded corners & edge margin.
+// Receives `inset_px` in `corner_radius` and depth via D3D11 viewport `MinDepth` (`pos.z = 0.0`).
+VSOut VSCardInterior(uint id : SV_VertexID) {
+    VSOut o;
+    float2 c = kCorners[id];
+    float inset = max(corner_radius, 0.0);
+    float2 inner_min = rect_px.xy + inset;
+    float2 inner_size = max(rect_px.zw - inset * 2.0, float2(0.0, 0.0));
+    float2 px = inner_min + c * inner_size;
+
+    float2 ndc;
+    ndc.x = (px.x / max(screen_size.x, 1.0)) * 2.0 - 1.0;
+    ndc.y = 1.0 - (px.y / max(screen_size.y, 1.0)) * 2.0;
+
+    o.pos = float4(ndc, 0.0, 1.0);
+    o.px = px;
+    o.uv = (px - rect_px.xy) / max(rect_px.zw, float2(1.0, 1.0));
+    return o;
+}
+
+float4 PSCardInterior(VSOut i) : SV_Target {
+    float3 card_rgb;
+    if (has_texture > 0.5) {
+        card_rgb = card_tex.Sample(linear_clamp, i.uv).rgb;
+        card_rgb = lerp(card_rgb, card_rgb * 0.65, saturate(dim));
+    } else {
+        float grad = saturate(i.uv.y);
+        float3 top_col = float3(0.165, 0.185, 0.235);
+        float3 bot_col = float3(0.100, 0.115, 0.155);
+        card_rgb = lerp(top_col, bot_col, grad);
+        float2 centered = i.uv - 0.5;
+        float radial = 1.0 - saturate(dot(centered, centered) * 1.4);
+        card_rgb += radial * 0.025;
+        card_rgb = lerp(card_rgb, card_rgb * 0.72, saturate(dim));
+    }
+    return float4(card_rgb, 1.0);
 }

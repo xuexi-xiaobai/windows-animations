@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR, PWSTR};
@@ -34,7 +35,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_LWIN, VK_RWIN,
+    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_DOWN, VK_LMENU, VK_LWIN, VK_RMENU,
+    VK_RWIN,
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -43,14 +45,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
-    SetWindowsHookExW, SystemParametersInfoW, UnhookWindowsHookEx, WindowFromPoint, ANIMATIONINFO,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HHOOK,
-    HTCLOSE, HTMAXBUTTON, HTMINBUTTON, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, OBJID_WINDOW,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SPIF_SENDCHANGE, SPI_GETANIMATION, SPI_SETANIMATION,
+    SetWindowsHookExW, ShowWindowAsync, SystemParametersInfoW, UnhookWindowsHookEx,
+    WindowFromPoint, ANIMATIONINFO, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HHOOK, HTCLOSE, HTMAXBUTTON,
+    HTMINBUTTON, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, OBJID_WINDOW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SPIF_SENDCHANGE, SPI_GETANIMATION, SPI_SETANIMATION, SW_SHOWMINNOACTIVE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WS_CAPTION,
-    WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX,
 };
 
 /// Window classes that must never be animated: the desktop, shell surfaces and popup menus.
@@ -70,7 +74,7 @@ const OFFSCREEN_THRESHOLD: i32 = -10_000;
 
 /// Maximum time the mouse/keyboard hook waits for the GPU thread to commit and
 /// `DwmFlush` a Pre-Hold frame before releasing the click to the target app.
-const PRE_HOLD_WAIT_TIMEOUT: Duration = Duration::from_millis(45);
+const PRE_HOLD_WAIT_TIMEOUT: Duration = Duration::from_millis(110);
 
 // ---------------------------------------------------------------------------
 // Native minimize animation opt-out
@@ -310,10 +314,48 @@ pub fn get_window_title(hwnd: HWND) -> String {
 /// (`QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_PRESENTATION_MODE`), and a borderless
 /// foreground window whose frame covers its entire monitor.
 pub fn is_fullscreen_app_active() -> bool {
-    if let Ok(state) = unsafe { SHQueryUserNotificationState() } {
-        if state.0 == QUNS_RUNNING_D3D_FULL_SCREEN.0 || state.0 == QUNS_PRESENTATION_MODE.0 {
-            return true;
+    static CACHE: Mutex<(isize, Option<Instant>, bool)> = Mutex::new((0, None, false));
+    let fg_raw = unsafe { GetForegroundWindow().0 as isize };
+    let now = Instant::now();
+    if let Ok(guard) = CACHE.lock() {
+        if guard.0 == fg_raw {
+            if let Some(ts) = guard.1 {
+                if now.saturating_duration_since(ts) < Duration::from_millis(250) {
+                    return guard.2;
+                }
+            }
         }
+    }
+
+    let active = is_fullscreen_app_active_uncached();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = (fg_raw, Some(Instant::now()), active);
+    }
+    active
+}
+
+fn is_quns_fullscreen_cached() -> bool {
+    static QUNS_CACHE: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
+    let now = Instant::now();
+    if let Ok(guard) = QUNS_CACHE.lock() {
+        if let Some(ts) = guard.0 {
+            if now.saturating_duration_since(ts) < Duration::from_millis(250) {
+                return guard.1;
+            }
+        }
+    }
+    let active = unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| {
+        state.0 == QUNS_RUNNING_D3D_FULL_SCREEN.0 || state.0 == QUNS_PRESENTATION_MODE.0
+    });
+    if let Ok(mut guard) = QUNS_CACHE.lock() {
+        *guard = (Some(Instant::now()), active);
+    }
+    active
+}
+
+fn is_fullscreen_app_active_uncached() -> bool {
+    if is_quns_fullscreen_cached() {
+        return true;
     }
 
     unsafe {
@@ -386,7 +428,9 @@ pub fn is_eligible_window(hwnd: HWND, config: &AppConfig, own_pid: u32) -> bool 
         }
 
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if ex_style & WS_EX_TOOLWINDOW.0 != 0 && ex_style & WS_EX_APPWINDOW.0 == 0 {
+        if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0
+            && ex_style & WS_EX_APPWINDOW.0 == 0
+        {
             return false;
         }
 
@@ -422,6 +466,61 @@ struct TrackerShared {
 }
 
 static TRACKER_STATE: Mutex<Option<TrackerShared>> = Mutex::new(None);
+static ANIMATION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_PREWARM_MS: AtomicU64 = AtomicU64::new(0);
+static PREWARM_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+pub(crate) fn set_animation_active(active: bool) {
+    ANIMATION_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+#[inline]
+fn try_take_prewarm_slot(cooldown_ms: u64) -> bool {
+    let now_ms = PREWARM_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    let prev = LAST_PREWARM_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < cooldown_ms {
+        return false;
+    }
+    LAST_PREWARM_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
+fn send_prewarm_cmd() {
+    let tx = {
+        let guard = state_lock();
+        guard.as_ref().map(|s| s.tx.clone())
+    };
+    if let Some(tx) = tx {
+        let _ = tx.send(AppCommand::PreWarmOverlay);
+    }
+}
+
+fn maybe_prewarm_on_mouse_move(pt: POINT) {
+    if ANIMATION_ACTIVE.load(Ordering::Relaxed) || !try_take_prewarm_slot(450) {
+        return;
+    }
+    if point_in_taskbar(pt) {
+        send_prewarm_cmd();
+        return;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid()
+        || !unsafe { IsWindow(fg).as_bool() }
+        || is_iconic(fg)
+        || is_ignored_class(&window_class(fg))
+    {
+        return;
+    }
+    if let Some(rect) = get_window_extended_rect(fg) {
+        if rect_is_usable(rect) && is_in_titlebar_right_strip(fg, rect, pt) {
+            send_prewarm_cmd();
+        }
+    }
+}
 
 fn state_lock() -> MutexGuard<'static, Option<TrackerShared>> {
     // A panic elsewhere must not permanently disable tracking.
@@ -536,7 +635,18 @@ fn handle_minimize_start(hwnd: HWND) {
         (shared.tx.clone(), rect, process_name, title, z_rank)
     };
 
-    crate::show_overlay_for_animation();
+    let below_upper = take_recent_bg_minimize_anchor(key).or_else(|| {
+        if !is_iconic(hwnd) {
+            crate::capture::dxgi_dup::find_lowest_occluding_upper_window(
+                key,
+                rect,
+                crate::current_overlay_hwnd(),
+            )
+        } else {
+            None
+        }
+    });
+    crate::show_overlay_for_animation_below(below_upper);
 
     let cursor = cursor_position();
     let _ = tx.send(AppCommand::MinimizeStart {
@@ -552,6 +662,11 @@ fn handle_minimize_start(hwnd: HWND) {
 
 fn handle_minimize_end(hwnd: HWND) {
     let key = hwnd_key(hwnd);
+    // A foreground notification may have claimed this same transition
+    // already. Do not reset the clock or invalidate its conceal generation.
+    if crate::window_cloak::is_actively_restoring(key) {
+        return;
+    }
 
     // Synchronously claim concealment on the UI thread BEFORE `EVENT_SYSTEM_FOREGROUND`
     // or any watchdog can prematurely reveal the window during a Restore or mid-minimize
@@ -651,12 +766,19 @@ fn handle_foreground_change(hwnd: HWND, is_foreground_event: bool) {
     // preserving any iconic minimizing window whose `MinimizeStart` arrives 1-5ms later.
     cancel_hold_nonblocking(key);
 
-    // Do NOT reveal immediately at t=0ms because Windows often delivers FOREGROUND
-    // 1-10ms BEFORE MINIMIZEEND (especially when interrupting an in-flight Minimize).
-    // Mark it so the 150ms watchdog reveals it automatically if no MinimizeEnd follows.
+    // On Chromium the foreground event can lead MINIMIZEEND by tens of
+    // milliseconds. Only claim a genuine non-iconic, tracked restore. Moves
+    // and unrelated focus changes still use the existing orphan watchdog.
     if !is_iconic(hwnd) {
         if crate::window_cloak::is_concealed(key) {
-            crate::window_cloak::mark_seen_non_iconic(key);
+            let resume = is_foreground_event && unsafe { GetForegroundWindow() } == hwnd
+                && state_lock().as_ref().and_then(|s| s.windows.get(&key))
+                    .is_some_and(|info| info.was_minimized && rect_is_usable(info.last_rect));
+            if resume {
+                handle_minimize_end(hwnd);
+            } else {
+                crate::window_cloak::mark_seen_non_iconic(key);
+            }
             return;
         }
         // If NOT tracked in our map yet stuck cloaked (e.g. stranded by an earlier
@@ -975,7 +1097,7 @@ fn classify_minimize_button_hit(
     nchittest: Option<usize>,
     has_maximize_box: bool,
 ) -> bool {
-    let title_h = scale_dpi(64, dpi);
+    let title_h = scale_dpi(46, dpi);
     if pt.y < rect.top - 4 || pt.y > rect.top + title_h || pt.x < rect.left || pt.x > rect.right {
         return false;
     }
@@ -990,37 +1112,34 @@ fn classify_minimize_button_hit(
 
     let (min_left, min_right) = if !has_maximize_box {
         (
-            rect.right - scale_dpi(170, dpi),
-            rect.right - scale_dpi(28, dpi),
+            rect.right - scale_dpi(115, dpi),
+            rect.right - scale_dpi(36, dpi),
         )
     } else {
         (
-            rect.right - scale_dpi(160, dpi),
-            rect.right - scale_dpi(60, dpi),
+            rect.right - scale_dpi(145, dpi),
+            rect.right - scale_dpi(72, dpi),
         )
     };
     pt.x >= min_left && pt.x <= min_right
 }
 
-/// Checks whether `pt` lies on the target window's Minimize button (`—`),
-/// supporting both standard Win32 (`WM_NCHITTEST == HTMINBUTTON`) and custom-chrome
-/// titlebars (Edge, Electron, WeChat, CEF/LoL, UWP) via DPI-accurate caption geometry.
-fn is_on_minimize_button(hwnd: HWND, rect: RectPx, pt: POINT) -> bool {
-    unsafe {
-        let dpi = effective_dpi_for_window(hwnd);
-        let title_h = scale_dpi(64, dpi);
-        if pt.y < rect.top - 4
-            || pt.y > rect.top + title_h
-            || pt.x < rect.left
-            || pt.x > rect.right
-        {
-            return false;
-        }
-
-        // Fast Win32 hit-test (10ms timeout so hung apps never stall input).
-        let lparam = LPARAM(((pt.y as i16 as u16 as u32) << 16 | (pt.x as i16 as u16 as u32)) as isize);
-        let mut hit: usize = 0;
-        let ok = SendMessageTimeoutW(
+/// Shared fast `WM_NCHITTEST` query (10ms timeout so hung apps never stall input).
+fn query_caption_nchittest(hwnd: HWND, rect: RectPx, pt: POINT) -> Option<(i32, Option<usize>)> {
+    let dpi = effective_dpi_for_window(hwnd);
+    let title_h = scale_dpi(46, dpi);
+    if pt.y < rect.top - 4
+        || pt.y > rect.top + title_h
+        || pt.x < rect.left
+        || pt.x > rect.right
+    {
+        return None;
+    }
+    let lparam =
+        LPARAM(((pt.y as i16 as u16 as u32) << 16 | (pt.x as i16 as u16 as u32)) as isize);
+    let mut hit: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
             hwnd,
             WM_NCHITTEST,
             WPARAM(0),
@@ -1028,28 +1147,215 @@ fn is_on_minimize_button(hwnd: HWND, rect: RectPx, pt: POINT) -> bool {
             SMTO_ABORTIFHUNG | SMTO_BLOCK,
             10,
             Some(&mut hit),
-        );
-        let nchittest = if ok.0 != 0 { Some(hit) } else { None };
-        let has_maximize_box = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZEBOX.0) != 0;
-
-        classify_minimize_button_hit(
-            rect,
-            PointPx { x: pt.x, y: pt.y },
-            dpi,
-            nchittest,
-            has_maximize_box,
         )
+    };
+    let nchittest = if ok.0 != 0 { Some(hit) } else { None };
+    Some((dpi, nchittest))
+}
+
+/// Classifies whether `pt` hits a window's Close (`×`) button using `WM_NCHITTEST`
+/// when decisive and DPI-scaled rightmost caption slot geometry for custom-chrome apps.
+fn classify_close_button_hit(
+    rect: RectPx,
+    pt: PointPx,
+    dpi: i32,
+    nchittest: Option<usize>,
+) -> bool {
+    let title_h = scale_dpi(46, dpi);
+    if pt.y < rect.top - 4 || pt.y > rect.top + title_h || pt.x < rect.left || pt.x > rect.right {
+        return false;
     }
+    if let Some(hit) = nchittest {
+        if hit == HTCLOSE as usize {
+            return true;
+        }
+        if hit == HTMINBUTTON as usize || hit == HTMAXBUTTON as usize {
+            return false;
+        }
+    }
+    let close_left = rect.right - scale_dpi(48, dpi);
+    pt.x >= close_left && pt.x <= rect.right + 4
+}
+
+/// Checks whether `pt` lies on the target window's Close button (`×`).
+fn is_on_close_button(hwnd: HWND, rect: RectPx, pt: POINT) -> bool {
+    let Some((dpi, nchittest)) = query_caption_nchittest(hwnd, rect, pt) else {
+        return false;
+    };
+    classify_close_button_hit(rect, PointPx { x: pt.x, y: pt.y }, dpi, nchittest)
+}
+
+/// Strict hit classifier for intercepting/swallowing a Minimize (`-`) click on an occluded
+/// background window without activating it.
+///
+/// Never matches Maximize (`□`), Close (`×`), or empty titlebar areas on windows that
+/// implement native `WM_NCHITTEST` (detected via `close_slot_is_htclose`).
+fn classify_bg_minimize_button_hit(
+    rect: RectPx,
+    pt: PointPx,
+    dpi: i32,
+    nchittest: Option<usize>,
+    close_slot_is_htclose: bool,
+    has_maximize_box: bool,
+) -> bool {
+    let title_h = scale_dpi(42, dpi);
+    if pt.y < rect.top - 4 || pt.y > rect.top + title_h || pt.x < rect.left || pt.x > rect.right {
+        return false;
+    }
+    if let Some(hit) = nchittest {
+        if hit == HTMINBUTTON as usize {
+            return true;
+        }
+        if hit == HTCLOSE as usize || hit == HTMAXBUTTON as usize {
+            return false;
+        }
+        if close_slot_is_htclose {
+            return false;
+        }
+    }
+
+    let (min_left, min_right) = if !has_maximize_box {
+        (
+            rect.right - scale_dpi(96, dpi),
+            rect.right - scale_dpi(46, dpi),
+        )
+    } else {
+        (
+            rect.right - scale_dpi(138, dpi),
+            rect.right - scale_dpi(92, dpi),
+        )
+    };
+    pt.x >= min_left && pt.x <= min_right
+}
+
+/// Checks whether `pt` strictly hits an occluded background window's Minimize (`-`) button,
+/// safe to swallow without activating the window.
+fn is_on_bg_minimize_button(hwnd: HWND, rect: RectPx, pt: POINT) -> bool {
+    let Some((dpi, nchittest)) = query_caption_nchittest(hwnd, rect, pt) else {
+        return false;
+    };
+    if nchittest == Some(HTMINBUTTON as usize) {
+        return true;
+    }
+    if nchittest == Some(HTCLOSE as usize) || nchittest == Some(HTMAXBUTTON as usize) {
+        return false;
+    }
+    let close_probe = POINT {
+        x: rect.right - scale_dpi(20, dpi),
+        y: pt.y,
+    };
+    let close_slot_is_htclose = query_caption_nchittest(hwnd, rect, close_probe)
+        .and_then(|(_, hit)| hit)
+        == Some(HTCLOSE as usize);
+    let has_maximize_box =
+        unsafe { (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZEBOX.0) != 0 };
+    classify_bg_minimize_button_hit(
+        rect,
+        PointPx { x: pt.x, y: pt.y },
+        dpi,
+        nchittest,
+        close_slot_is_htclose,
+        has_maximize_box,
+    )
+}
+
+/// Checks whether `pt` lies on the target window's Minimize button (`—`),
+/// supporting both standard Win32 (`WM_NCHITTEST == HTMINBUTTON`) and custom-chrome
+/// titlebars (Edge, Electron, WeChat, CEF/LoL, UWP) via DPI-accurate caption geometry.
+fn is_on_minimize_button(hwnd: HWND, rect: RectPx, pt: POINT) -> bool {
+    let Some((dpi, nchittest)) = query_caption_nchittest(hwnd, rect, pt) else {
+        return false;
+    };
+    let has_maximize_box =
+        unsafe { (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZEBOX.0) != 0 };
+    classify_minimize_button_hit(
+        rect,
+        PointPx { x: pt.x, y: pt.y },
+        dpi,
+        nchittest,
+        has_maximize_box,
+    )
 }
 
 fn is_in_titlebar_right_strip(hwnd: HWND, rect: RectPx, pt: POINT) -> bool {
     let dpi = effective_dpi_for_window(hwnd);
-    let title_h = scale_dpi(68, dpi);
-    let strip_w = scale_dpi(260, dpi);
+    let title_h = scale_dpi(48, dpi);
+    let strip_w = scale_dpi(160, dpi);
     pt.y >= rect.top - 4
         && pt.y <= rect.top + title_h
         && pt.x >= rect.right - strip_w
         && pt.x <= rect.right
+}
+
+/// Tracks the window whose top-right caption strip received the most recent `WM_LBUTTONDOWN`
+/// so drag/selection releases near the top-right buttons never trigger false `PreHoldFrame`s.
+static LAST_CAPTION_MOUSE_DOWN: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
+const CAPTION_CLICK_MAX_DURATION: Duration = Duration::from_millis(2000);
+
+struct PendingBgMinimize {
+    tx: Sender<AppCommand>,
+    key: isize,
+    rect: RectPx,
+    upper_key: isize,
+    down_at: Instant,
+}
+
+/// Tracks a swallowed `WM_LBUTTONDOWN` on an occluded background window's Minimize (`-`)
+/// button so releasing on `-` minimizes the window in-place via `SW_SHOWMINNOACTIVE`
+/// without ever bringing it in front of the foreground window.
+static PENDING_BG_MINIMIZE: Mutex<Option<PendingBgMinimize>> = Mutex::new(None);
+
+/// Preserves the pre-minimize upper occluding HWND for up to 500ms so `handle_minimize_start`
+/// keeps the overlay strictly below the foreground window even after `ShowWindowAsync`
+/// changes the minimized window's Z-order.
+static LAST_BG_MINIMIZE_ANCHOR: Mutex<Option<(isize, isize, Instant)>> = Mutex::new(None);
+const BG_MINIMIZE_ANCHOR_TTL: Duration = Duration::from_millis(500);
+
+fn set_pending_bg_minimize(pending: Option<PendingBgMinimize>) {
+    if let Ok(mut guard) = PENDING_BG_MINIMIZE.lock() {
+        *guard = pending;
+    }
+}
+
+fn take_pending_bg_minimize() -> Option<PendingBgMinimize> {
+    PENDING_BG_MINIMIZE.lock().ok().and_then(|mut g| g.take())
+}
+
+fn record_bg_minimize_anchor(hwnd_key: isize, upper_key: isize) {
+    if let Ok(mut guard) = LAST_BG_MINIMIZE_ANCHOR.lock() {
+        *guard = Some((hwnd_key, upper_key, Instant::now()));
+    }
+}
+
+fn take_recent_bg_minimize_anchor(hwnd_key: isize) -> Option<HWND> {
+    let mut guard = LAST_BG_MINIMIZE_ANCHOR.lock().ok()?;
+    let (saved_key, upper_key, recorded_at) = (*guard)?;
+    if saved_key == hwnd_key && recorded_at.elapsed() <= BG_MINIMIZE_ANCHOR_TTL {
+        guard.take();
+        let upper = HWND(upper_key as *mut c_void);
+        if !upper.is_invalid() {
+            return Some(upper);
+        }
+    } else if recorded_at.elapsed() > BG_MINIMIZE_ANCHOR_TTL {
+        guard.take();
+    }
+    None
+}
+
+fn record_caption_mouse_down(hwnd_key: Option<isize>) {
+    if let Ok(mut guard) = LAST_CAPTION_MOUSE_DOWN.lock() {
+        *guard = hwnd_key.map(|k| (k, Instant::now()));
+    }
+}
+
+fn take_matching_caption_mouse_down(hwnd_key: isize) -> bool {
+    let Ok(mut guard) = LAST_CAPTION_MOUSE_DOWN.lock() else {
+        return false;
+    };
+    let Some((down_key, down_at)) = guard.take() else {
+        return false;
+    };
+    down_key == hwnd_key && down_at.elapsed() <= CAPTION_CLICK_MAX_DURATION
 }
 
 fn point_near_rect(rect: RectPx, pt: POINT) -> bool {
@@ -1085,6 +1391,9 @@ struct ForegroundHoldTarget {
     process_name: String,
     title: String,
     other_windows: Vec<(String, String)>,
+    has_iconic_other: bool,
+    min_enabled: bool,
+    close_enabled: bool,
 }
 
 struct HoldTargetLookup {
@@ -1093,16 +1402,22 @@ struct HoldTargetLookup {
     used_fallback: bool,
 }
 
-fn is_hold_capture_enabled(shared: &TrackerShared) -> bool {
-    let (enabled, min_enabled, skip_fullscreen) = {
+/// Returns `(minimize_prehold_enabled, close_prehold_enabled)` for the active config.
+fn hold_capture_flags(shared: &TrackerShared) -> (bool, bool) {
+    let (enabled, min_enabled, close_enabled, skip_fullscreen) = {
         let cfg = config_read(&shared.config);
         (
             cfg.general.enabled,
             cfg.minimize.enabled,
+            cfg.close.enabled,
             cfg.general.skip_fullscreen_apps,
         )
     };
-    enabled && min_enabled && !(skip_fullscreen && is_fullscreen_app_active())
+    if !enabled || (skip_fullscreen && is_fullscreen_app_active()) {
+        (false, false)
+    } else {
+        (min_enabled, close_enabled)
+    }
 }
 
 fn build_hold_target(
@@ -1110,6 +1425,8 @@ fn build_hold_target(
     hwnd: HWND,
     key: isize,
     include_other_windows: bool,
+    min_enabled: bool,
+    close_enabled: bool,
 ) -> Option<ForegroundHoldTarget> {
     if !ensure_tracked(shared, hwnd, key) {
         return None;
@@ -1128,12 +1445,19 @@ fn build_hold_target(
         return None;
     }
 
+    let mut has_iconic_other = false;
     let other_windows = if include_other_windows {
         shared
             .windows
             .iter()
             .filter(|(&k, _)| k != key)
-            .map(|(_, info)| (info.process_name.clone(), info.title.clone()))
+            .map(|(&k, info)| {
+                let h = HWND(k as *mut c_void);
+                if unsafe { IsIconic(h).as_bool() } {
+                    has_iconic_other = true;
+                }
+                (info.process_name.clone(), info.title.clone())
+            })
             .collect()
     } else {
         Vec::new()
@@ -1149,6 +1473,9 @@ fn build_hold_target(
         process_name: info.process_name.clone(),
         title: info.title.clone(),
         other_windows,
+        has_iconic_other,
+        min_enabled,
+        close_enabled,
     })
 }
 
@@ -1156,10 +1483,11 @@ fn resolve_point_window_for_hold(pt: POINT) -> Option<ForegroundHoldTarget> {
     let hwnd = point_root_window(pt)?;
     let mut guard = state_lock();
     let shared = guard.as_mut()?;
-    if !is_hold_capture_enabled(shared) {
+    let (min_enabled, close_enabled) = hold_capture_flags(shared);
+    if !min_enabled && !close_enabled {
         return None;
     }
-    build_hold_target(shared, hwnd, hwnd_key(hwnd), false)
+    build_hold_target(shared, hwnd, hwnd_key(hwnd), false, min_enabled, close_enabled)
 }
 
 fn resolve_foreground_for_hold(
@@ -1181,7 +1509,8 @@ fn resolve_foreground_for_hold(
         };
     };
 
-    if !is_hold_capture_enabled(shared) {
+    let (min_enabled, close_enabled) = hold_capture_flags(shared);
+    if !min_enabled && !close_enabled {
         return HoldTargetLookup {
             target: None,
             raw_fg,
@@ -1249,7 +1578,14 @@ fn resolve_foreground_for_hold(
         };
     };
 
-    let target = build_hold_target(shared, fg, key, include_other_windows);
+    let target = build_hold_target(
+        shared,
+        fg,
+        key,
+        include_other_windows,
+        min_enabled,
+        close_enabled,
+    );
     HoldTargetLookup {
         target,
         raw_fg,
@@ -1264,13 +1600,19 @@ fn get_eligible_foreground_for_hold(
     resolve_foreground_for_hold(include_other_windows, allow_last_fg_fallback).target
 }
 
-fn trigger_pre_hold_and_wait(tx: Sender<AppCommand>, hwnd_key: isize, rect: RectPx) {
-    crate::show_overlay_for_animation();
+fn trigger_pre_hold_and_wait_below(
+    tx: Sender<AppCommand>,
+    hwnd_key: isize,
+    rect: RectPx,
+    below_upper: Option<HWND>,
+) {
+    crate::show_overlay_for_animation_below(below_upper);
     let (ack_tx, ack_rx) = bounded::<()>(1);
     if tx
         .send(AppCommand::PreHoldFrame {
             hwnd: hwnd_key,
             rect,
+            allow_occluded: below_upper.is_some(),
             ack: ack_tx,
         })
         .is_ok()
@@ -1292,6 +1634,30 @@ fn trigger_pre_hold_and_wait(tx: Sender<AppCommand>, hwnd_key: isize, rect: Rect
     }
 }
 
+fn trigger_pre_hold_and_wait(tx: Sender<AppCommand>, hwnd_key: isize, rect: RectPx) {
+    trigger_pre_hold_and_wait_below(tx, hwnd_key, rect, None);
+}
+
+/// Decide whether a taskbar click should pre-hold the current foreground window.
+/// Never pre-holds `MatchesOtherButton`, and refuses `Unknown` when another tracked
+/// window is already iconic (e.g. Electron/localized apps like T3 Code restoring from
+/// taskbar) or when an animation burst is in progress.
+fn should_prehold_on_taskbar_click(
+    cls: TaskbarClickMatch,
+    min_enabled: bool,
+    has_iconic_other: bool,
+    anim_active: bool,
+) -> bool {
+    if !min_enabled {
+        return false;
+    }
+    match cls {
+        TaskbarClickMatch::MatchesForeground => !anim_active,
+        TaskbarClickMatch::MatchesOtherButton => false,
+        TaskbarClickMatch::Unknown => !has_iconic_other && !anim_active,
+    }
+}
+
 unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
     wparam: WPARAM,
@@ -1299,7 +1665,10 @@ unsafe extern "system" fn low_level_mouse_proc(
 ) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
-        if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP {
+        if msg == WM_MOUSEMOVE {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            maybe_prewarm_on_mouse_move(info.pt);
+        } else if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP {
             let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             let pt = info.pt;
             let in_taskbar = point_in_taskbar(pt);
@@ -1308,9 +1677,65 @@ unsafe extern "system" fn low_level_mouse_proc(
             let resolved_fg = lookup.target.as_ref().map_or(0, |t| t.key);
 
             if msg == WM_LBUTTONDOWN {
+                set_pending_bg_minimize(None);
+                let pt_target_opt = if !in_taskbar {
+                    resolve_point_window_for_hold(pt)
+                } else {
+                    None
+                };
+
+                // If the user presses the Minimize (`-`) button of a background window that is
+                // currently occluded behind an upper window (e.g. Clash Verge above T3 Code),
+                // swallow the click so Windows never activates/raises the background window,
+                // pre-capture an isolated snapshot while the button is held, and minimize via
+                // `SW_SHOWMINNOACTIVE` strictly behind the foreground window on MouseUp.
+                if let Some(ref pt_target) = pt_target_opt {
+                    if pt_target.min_enabled
+                        && is_in_titlebar_right_strip(pt_target.hwnd, pt_target.rect, pt)
+                        && (GetWindowLongPtrW(pt_target.hwnd, GWL_STYLE) as u32 & WS_MINIMIZEBOX.0)
+                            != 0
+                    {
+                        if let Some(upper_hwnd) =
+                            crate::capture::dxgi_dup::find_lowest_occluding_upper_window(
+                                pt_target.key,
+                                pt_target.rect,
+                                crate::current_overlay_hwnd(),
+                            )
+                        {
+                            if is_on_bg_minimize_button(pt_target.hwnd, pt_target.rect, pt) {
+                                record_caption_mouse_down(None);
+                                set_pending_bg_minimize(Some(PendingBgMinimize {
+                                    tx: pt_target.tx.clone(),
+                                    key: pt_target.key,
+                                    rect: pt_target.rect,
+                                    upper_key: upper_hwnd.0 as isize,
+                                    down_at: Instant::now(),
+                                }));
+                                let _ = pt_target.tx.send(AppCommand::PreWarmOverlay);
+                                if !ANIMATION_ACTIVE.load(Ordering::Relaxed) {
+                                    let _ = pt_target.tx.send(AppCommand::CaptureIsolatedSnapshot {
+                                        hwnd: pt_target.key,
+                                        rect: pt_target.rect,
+                                    });
+                                }
+                                if crate::is_trace_active() {
+                                    crate::trace_log(&format!(
+                                        "BgMinimizeDown hwnd={:#x} upper={:#x} pt=({},{})",
+                                        pt_target.key,
+                                        upper_hwnd.0 as isize,
+                                        pt.x,
+                                        pt.y
+                                    ));
+                                }
+                                return LRESULT(1);
+                            }
+                        }
+                    }
+                }
+
                 let warm_target = if in_taskbar {
                     lookup.target
-                } else if let Some(pt_target) = resolve_point_window_for_hold(pt) {
+                } else if let Some(pt_target) = pt_target_opt {
                     if is_in_titlebar_right_strip(pt_target.hwnd, pt_target.rect, pt) {
                         Some(pt_target)
                     } else {
@@ -1332,14 +1757,63 @@ unsafe extern "system" fn low_level_mouse_proc(
                     ));
                 }
                 if let Some(target) = warm_target {
-                    // Refresh VRAM snapshot immediately when user presses down on titlebar/taskbar
-                    // so the subsequent Hold Frame & Genie texture is 100% up-to-date.
-                    let _ = target.tx.send(AppCommand::RefreshSnapshot {
-                        hwnd: target.key,
-                        rect: target.rect,
-                    });
+                    record_caption_mouse_down(if in_taskbar { None } else { Some(target.key) });
+                    // Pre-warm overlay buffers (expand from 1x1 idle shrink if needed) and refresh
+                    // VRAM snapshot immediately on MouseDown so MouseUp PreHold takes <0.5ms.
+                    let _ = target.tx.send(AppCommand::PreWarmOverlay);
+                    if !ANIMATION_ACTIVE.load(Ordering::Relaxed) {
+                        let _ = target.tx.send(AppCommand::RefreshSnapshot {
+                            hwnd: target.key,
+                            rect: target.rect,
+                        });
+                    }
+                } else {
+                    record_caption_mouse_down(None);
+                    if in_taskbar {
+                        // Desktop or minimized-app restore click from taskbar: still wake overlay &
+                        // capturer on MouseDown so cold-wake never blocks Frame 0.
+                        send_prewarm_cmd();
+                    }
                 }
             } else if msg == WM_LBUTTONUP {
+                if let Some(bg) = take_pending_bg_minimize() {
+                    let bg_hwnd = HWND(bg.key as *mut c_void);
+                    let still_on_btn = !in_taskbar
+                        && bg.down_at.elapsed() <= CAPTION_CLICK_MAX_DURATION
+                        && !bg_hwnd.is_invalid()
+                        && IsWindow(bg_hwnd).as_bool()
+                        && !IsIconic(bg_hwnd).as_bool()
+                        && point_root_window(pt) == Some(bg_hwnd)
+                        && is_on_bg_minimize_button(bg_hwnd, bg.rect, pt);
+                    if still_on_btn {
+                        let upper_hwnd =
+                            crate::capture::dxgi_dup::find_lowest_occluding_upper_window(
+                                bg.key,
+                                bg.rect,
+                                crate::current_overlay_hwnd(),
+                            )
+                            .unwrap_or(HWND(bg.upper_key as *mut c_void));
+                        record_bg_minimize_anchor(bg.key, upper_hwnd.0 as isize);
+                        if crate::is_trace_active() {
+                            crate::trace_log(&format!(
+                                "BgMinimizeUp hwnd={:#x} upper={:#x} pt=({},{})",
+                                bg.key,
+                                upper_hwnd.0 as isize,
+                                pt.x,
+                                pt.y
+                            ));
+                        }
+                        trigger_pre_hold_and_wait_below(
+                            bg.tx,
+                            bg.key,
+                            bg.rect,
+                            Some(upper_hwnd),
+                        );
+                        let _ = ShowWindowAsync(bg_hwnd, SW_SHOWMINNOACTIVE);
+                    }
+                    return LRESULT(1);
+                }
+
                 let target = if !in_taskbar
                     && lookup
                         .target
@@ -1353,14 +1827,20 @@ unsafe extern "system" fn low_level_mouse_proc(
                 let effective_fg = target.as_ref().map_or(0, |t| t.key);
 
                 if let Some(target) = target {
-                    // Pre-commit pixel-identical Hold Frame right before the click reaches the app.
-                    // For taskbar clicks, pre-hold whenever the click hits the foreground window's
-                    // button OR is Unknown (localized/Electron app or empty UIA), while filtering
-                    // out other tracked apps, shell chrome (Start/Search/etc.), and empty space.
+                    // Pre-commit pixel-identical Hold Frame right before the click reaches the app
+                    // for Minimize (`—`), Close (`×`), or minimizing the active taskbar button.
                     let pt_px = PointPx { x: pt.x, y: pt.y };
-                    let hit_min_btn = is_on_minimize_button(target.hwnd, target.rect, pt);
+                    let caption_down_ok =
+                        !in_taskbar && take_matching_caption_mouse_down(target.key);
+                    let hit_min_btn = caption_down_ok
+                        && target.min_enabled
+                        && is_on_minimize_button(target.hwnd, target.rect, pt);
+                    let hit_close_btn = caption_down_ok
+                        && !hit_min_btn
+                        && target.close_enabled
+                        && is_on_close_button(target.hwnd, target.rect, pt);
                     let mut taskbar_class: Option<TaskbarClickMatch> = None;
-                    let hit_taskbar_hold = if !hit_min_btn && in_taskbar {
+                    let hit_taskbar_hold = if !hit_min_btn && !hit_close_btn && in_taskbar {
                         let cls = target.taskbar.classify_taskbar_click(
                             pt_px,
                             &target.process_name,
@@ -1368,18 +1848,23 @@ unsafe extern "system" fn low_level_mouse_proc(
                             &target.other_windows,
                         );
                         taskbar_class = Some(cls);
-                        cls != TaskbarClickMatch::MatchesOtherButton
+                        should_prehold_on_taskbar_click(
+                            cls,
+                            target.min_enabled,
+                            target.has_iconic_other,
+                            ANIMATION_ACTIVE.load(Ordering::Relaxed),
+                        )
                     } else {
                         false
                     };
-                    let will_pre_hold = hit_min_btn || hit_taskbar_hold;
+                    let will_pre_hold = hit_min_btn || hit_close_btn || hit_taskbar_hold;
 
                     if crate::is_trace_active() {
                         let cls_str = taskbar_class
                             .map_or_else(|| "None".to_string(), |c| format!("{c:?}"));
                         crate::trace_log(&format!(
-                            "MouseUp pt=({},{}) in_taskbar={} fg={:#x} resolved_fg={:#x} used_fallback={} hit_min_btn={} taskbar_class={} will_pre_hold={}",
-                            pt.x, pt.y, in_taskbar, lookup.raw_fg, effective_fg, lookup.used_fallback, hit_min_btn, cls_str, will_pre_hold
+                            "MouseUp pt=({},{}) in_taskbar={} fg={:#x} resolved_fg={:#x} used_fallback={} hit_min_btn={} hit_close_btn={} taskbar_class={} will_pre_hold={}",
+                            pt.x, pt.y, in_taskbar, lookup.raw_fg, effective_fg, lookup.used_fallback, hit_min_btn, hit_close_btn, cls_str, will_pre_hold
                         ));
                     }
 
@@ -1388,7 +1873,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                     }
                 } else if crate::is_trace_active() {
                     crate::trace_log(&format!(
-                        "MouseUp pt=({},{}) in_taskbar={} fg={:#x} resolved_fg=0x0 used_fallback={} hit_min_btn=false taskbar_class=None will_pre_hold=false",
+                        "MouseUp pt=({},{}) in_taskbar={} fg={:#x} resolved_fg=0x0 used_fallback={} hit_min_btn=false hit_close_btn=false taskbar_class=None will_pre_hold=false",
                         pt.x, pt.y, in_taskbar, lookup.raw_fg, lookup.used_fallback
                     ));
                 }
@@ -1405,13 +1890,22 @@ unsafe extern "system" fn low_level_keyboard_proc(
 ) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_KEYDOWN {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        if kb.vkCode == VK_DOWN.0 as u32 {
+        let vk = kb.vkCode;
+        if vk == VK_LWIN.0 as u32
+            || vk == VK_RWIN.0 as u32
+            || vk == VK_LMENU.0 as u32
+            || vk == VK_RMENU.0 as u32
+        {
+            if !ANIMATION_ACTIVE.load(Ordering::Relaxed) && try_take_prewarm_slot(450) {
+                send_prewarm_cmd();
+            }
+        } else if vk == VK_DOWN.0 as u32 {
             let win_down = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
                 || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
             if win_down {
                 if let Some(target) = get_eligible_foreground_for_hold(false, false) {
                     // Win+Down minimizes only when window is not maximized.
-                    if !IsZoomed(target.hwnd).as_bool() {
+                    if target.min_enabled && !IsZoomed(target.hwnd).as_bool() {
                         trigger_pre_hold_and_wait(target.tx, target.key, target.rect);
                     }
                 }
@@ -1483,7 +1977,9 @@ unsafe extern "system" fn visible_window_enum_proc(hwnd: HWND, lparam: LPARAM) -
     }
 
     let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    if ex_style & WS_EX_TOOLWINDOW.0 != 0 && ex_style & WS_EX_APPWINDOW.0 == 0 {
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0
+        && ex_style & WS_EX_APPWINDOW.0 == 0
+    {
         return BOOL(1);
     }
 
@@ -1621,6 +2117,13 @@ impl WindowTracker {
     pub fn tick_snapshot_refresh(&self) {
         crate::window_cloak::sweep_stale_restores(Duration::from_millis(1800));
 
+        // Pause periodic 300ms snapshot polling once user input has been idle >= 15s,
+        // letting the GPU thread release DesktopCapturer + trim shared hybrid-GPU memory
+        // down to baseline without being woken by taskbar clock / background repaints.
+        if is_user_input_idle(Duration::from_secs(15)) {
+            return;
+        }
+
         let foreground = unsafe { GetForegroundWindow() };
         if !foreground.is_invalid() {
             refresh_window_snapshot_only(foreground);
@@ -1709,10 +2212,32 @@ impl Drop for WindowTracker {
     }
 }
 
+fn is_user_input_idle(threshold: Duration) -> bool {
+    static INPUT_TRACKER: std::sync::Mutex<Option<(u32, Instant)>> = std::sync::Mutex::new(None);
+    let mut lii = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { !GetLastInputInfo(&mut lii).as_bool() } {
+        return false;
+    }
+    let now = Instant::now();
+    let mut guard = INPUT_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    match *guard {
+        Some((prev_tick, last_changed)) if prev_tick == lii.dwTime => {
+            now.saturating_duration_since(last_changed) >= threshold
+        }
+        _ => {
+            *guard = Some((lii.dwTime, now));
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::HTCLIENT;
+    use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT};
 
     #[test]
     fn classify_win32_nchittest_precedence() {
@@ -1835,12 +2360,34 @@ mod tests {
             Some(HTCLIENT as usize),
             true,
         ));
-        // Below titlebar height (140px > scale_dpi(64, 192) = 128px):
+        // Below titlebar height (110px > scale_dpi(46, 192) = 92px) must reject toolbar clicks:
         assert!(!classify_minimize_button_hit(
             rect,
             PointPx {
                 x: rect.right - 180,
-                y: rect.top + 140,
+                y: rect.top + 110,
+            },
+            192,
+            Some(HTCLIENT as usize),
+            true,
+        ));
+        // Center of standard Maximize button (69dp = 138px from right) must NOT trigger Minimize:
+        assert!(!classify_minimize_button_hit(
+            rect,
+            PointPx {
+                x: rect.right - 138,
+                y: rect.top + 28,
+            },
+            192,
+            Some(HTCLIENT as usize),
+            true,
+        ));
+        // Toolbar/tab buttons to the left of Minimize (160dp = 320px from right) must reject:
+        assert!(!classify_minimize_button_hit(
+            rect,
+            PointPx {
+                x: rect.right - 320,
+                y: rect.top + 28,
             },
             192,
             Some(HTCLIENT as usize),
@@ -1892,6 +2439,151 @@ mod tests {
             96,
             Some(HTCLIENT as usize),
             false,
+        ));
+    }
+
+    #[test]
+    fn classify_close_button_hit_respects_nchittest_and_custom_chrome_bounds() {
+        let rect = RectPx::new(100, 100, 1500, 1000);
+        // HTCLOSE always matches inside titlebar right strip.
+        assert!(classify_close_button_hit(
+            rect,
+            PointPx {
+                x: rect.right - 20,
+                y: rect.top + 20,
+            },
+            144,
+            Some(HTCLOSE as usize),
+        ));
+        // HTMINBUTTON / HTMAXBUTTON must never trigger Close PreHold.
+        assert!(!classify_close_button_hit(
+            rect,
+            PointPx {
+                x: rect.right - 20,
+                y: rect.top + 20,
+            },
+            144,
+            Some(HTMINBUTTON as usize),
+        ));
+        // Custom-chrome HTCLIENT falls back to scaled rightmost 54px caption slot.
+        assert!(classify_close_button_hit(
+            rect,
+            PointPx {
+                x: rect.right - 24,
+                y: rect.top + 24,
+            },
+            144,
+            Some(HTCLIENT as usize),
+        ));
+        assert!(!classify_close_button_hit(
+            rect,
+            PointPx {
+                x: rect.right - 120,
+                y: rect.top + 24,
+            },
+            144,
+            Some(HTCLIENT as usize),
+        ));
+    }
+
+    #[test]
+    fn taskbar_prehold_skips_unknown_when_iconic_window_or_animation_active() {
+        assert!(should_prehold_on_taskbar_click(
+            TaskbarClickMatch::MatchesForeground,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_prehold_on_taskbar_click(
+            TaskbarClickMatch::MatchesForeground,
+            true,
+            false,
+            true
+        ));
+        assert!(!should_prehold_on_taskbar_click(
+            TaskbarClickMatch::MatchesOtherButton,
+            true,
+            false,
+            false
+        ));
+        assert!(should_prehold_on_taskbar_click(
+            TaskbarClickMatch::Unknown,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_prehold_on_taskbar_click(
+            TaskbarClickMatch::Unknown,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_prehold_on_taskbar_click(
+            TaskbarClickMatch::Unknown,
+            true,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn classify_bg_minimize_button_hit_respects_nchittest_and_avoids_maximize_or_caption() {
+        let rect = RectPx::new(0, 0, 2560, 1536);
+        let dpi = 192; // 200% DPI (1dp = 2px)
+
+        // Native / Win11 titleBarOverlay apps (T3 Code, Clash Verge, Edge):
+        // HTMINBUTTON always matches; HTMAXBUTTON / HTCLOSE always reject;
+        // HTCAPTION rejects whenever close slot returns HTCLOSE (empty titlebar left of `-`).
+        assert!(classify_bg_minimize_button_hit(
+            rect,
+            PointPx { x: rect.right - 230, y: 36 }, // 115dp
+            dpi,
+            Some(HTMINBUTTON as usize),
+            true,
+            true,
+        ));
+        assert!(!classify_bg_minimize_button_hit(
+            rect,
+            PointPx { x: rect.right - 184, y: 36 }, // 92dp (Maximize edge)
+            dpi,
+            Some(HTMAXBUTTON as usize),
+            true,
+            true,
+        ));
+        assert!(!classify_bg_minimize_button_hit(
+            rect,
+            PointPx { x: rect.right - 230, y: 36 }, // 115dp empty titlebar on Clash Verge
+            dpi,
+            Some(HTCAPTION as usize),
+            true,
+            true,
+        ));
+
+        // Custom-chrome without native WM_NCHITTEST (Windows Terminal HTCAPTION / QQ HTCLIENT):
+        // Matches strict [92dp..138dp] minimize slot and never steals Maximize (< 92dp).
+        assert!(classify_bg_minimize_button_hit(
+            rect,
+            PointPx { x: rect.right - 230, y: 36 }, // 115dp
+            dpi,
+            Some(HTCAPTION as usize),
+            false,
+            true,
+        ));
+        assert!(!classify_bg_minimize_button_hit(
+            rect,
+            PointPx { x: rect.right - 160, y: 36 }, // 80dp (Maximize)
+            dpi,
+            Some(HTCAPTION as usize),
+            false,
+            true,
+        ));
+        assert!(!classify_bg_minimize_button_hit(
+            rect,
+            PointPx { x: rect.right - 40, y: 36 }, // 20dp (Close)
+            dpi,
+            Some(HTCLIENT as usize),
+            false,
+            true,
         ));
     }
 }

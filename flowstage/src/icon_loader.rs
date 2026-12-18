@@ -2,7 +2,8 @@
 
 use crate::gpu::GpuContext;
 use crate::types::{AppGroup, AppId, BgraBitmap, GpuTexture};
-use std::collections::HashMap;
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, SIZE, WPARAM};
@@ -82,6 +83,9 @@ impl Drop for MemoryDcGuard {
 pub struct IconLoader {
     bitmap_cache: HashMap<AppId, BgraBitmap>,
     gpu_cache: HashMap<AppId, GpuTexture>,
+    async_in_flight: HashSet<AppId>,
+    async_tx: Sender<(AppId, BgraBitmap)>,
+    async_rx: Receiver<(AppId, BgraBitmap)>,
 }
 
 impl Default for IconLoader {
@@ -93,10 +97,23 @@ impl Default for IconLoader {
 impl IconLoader {
     #[allow(dead_code)]
     pub fn new() -> Self {
+        let (async_tx, async_rx) = unbounded();
         Self {
             bitmap_cache: HashMap::new(),
             gpu_cache: HashMap::new(),
+            async_in_flight: HashSet::new(),
+            async_tx,
+            async_rx,
         }
+    }
+
+    fn extract_icon_bitmap(group: &AppGroup) -> BgraBitmap {
+        ensure_com_initialized();
+
+        extract_tier1_aumid(group)
+            .or_else(|| extract_tier2_exe_jumbo(group))
+            .or_else(|| extract_tier3_window_icon(group))
+            .unwrap_or_else(|| generate_fallback_monogram(&group.app_id, &group.app_name))
     }
 
     #[allow(dead_code)]
@@ -105,13 +122,7 @@ impl IconLoader {
             return Some(cached.clone());
         }
 
-        ensure_com_initialized();
-
-        let bmp = extract_tier1_aumid(group)
-            .or_else(|| extract_tier2_exe_jumbo(group))
-            .or_else(|| extract_tier3_window_icon(group))
-            .unwrap_or_else(|| generate_fallback_monogram(&group.app_id, &group.app_name));
-
+        let bmp = Self::extract_icon_bitmap(group);
         self.bitmap_cache.insert(group.app_id.clone(), bmp.clone());
         Some(bmp)
     }
@@ -123,10 +134,14 @@ impl IconLoader {
         group: &AppGroup,
     ) -> Option<&GpuTexture> {
         if !self.gpu_cache.contains_key(&group.app_id) {
-            if let Some(bmp) = self.get_or_load_bitmap(group) {
-                if let Ok(tex) = GpuContext::upload_bgra_bitmap(device, &bmp) {
-                    self.gpu_cache.insert(group.app_id.clone(), tex);
-                }
+            // Avoid double-retaining 256x256 CPU bitmaps in `bitmap_cache` once uploaded to GPU.
+            let bmp = self
+                .bitmap_cache
+                .get(&group.app_id)
+                .cloned()
+                .unwrap_or_else(|| Self::extract_icon_bitmap(group));
+            if let Ok(tex) = GpuContext::upload_bgra_bitmap(device, &bmp) {
+                self.gpu_cache.insert(group.app_id.clone(), tex);
             }
         }
         self.gpu_cache.get(&group.app_id)
@@ -139,15 +154,60 @@ impl IconLoader {
 
     #[allow(dead_code)]
     pub fn preload_groups(&mut self, device: &ID3D11Device, groups: &[AppGroup]) {
+        let _ = self.poll_async_uploads(device);
         for group in groups {
             let _ = self.get_or_load_gpu(device, group);
         }
+    }
+
+    /// Spawn a background thread to extract missing app icons via Shell COM (`IShellItemImageFactory`
+    /// / `SHGetImageList`) off the main thread so `Win+Tab` Frame 0 never stalls 100+ ms on disk/COM.
+    pub fn prewarm_groups_async(&mut self, groups: &[AppGroup]) {
+        let mut to_load = Vec::new();
+        for group in groups {
+            if self.gpu_cache.contains_key(&group.app_id)
+                || self.async_in_flight.contains(&group.app_id)
+            {
+                continue;
+            }
+            self.async_in_flight.insert(group.app_id.clone());
+            to_load.push(group.clone());
+        }
+        if to_load.is_empty() {
+            return;
+        }
+        let tx = self.async_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("flowstage-icons-bg".to_string())
+            .spawn(move || {
+                for group in to_load {
+                    let bmp = Self::extract_icon_bitmap(&group);
+                    let _ = tx.send((group.app_id, bmp));
+                }
+            });
+    }
+
+    /// Upload any icons extracted by background prewarm threads to the GPU.
+    pub fn poll_async_uploads(&mut self, device: &ID3D11Device) -> bool {
+        let mut updated = false;
+        while let Ok((app_id, bmp)) = self.async_rx.try_recv() {
+            self.async_in_flight.remove(&app_id);
+            if !self.gpu_cache.contains_key(&app_id) {
+                if let Ok(tex) = GpuContext::upload_bgra_bitmap(device, &bmp) {
+                    self.gpu_cache.insert(app_id, tex);
+                    updated = true;
+                }
+            }
+        }
+        updated
     }
 
     #[allow(dead_code)]
     pub fn clear_cache(&mut self) {
         self.bitmap_cache.clear();
         self.gpu_cache.clear();
+        self.async_in_flight.clear();
+        while self.async_rx.try_recv().is_ok() {}
     }
 }
 

@@ -8,9 +8,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
-    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, DXGI_OUTPUT_DESC,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIDevice3, IDXGIFactory1,
+    IDXGIOutput1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, DXGI_OUTPUT_DESC,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 
 /// Shared GPU context bound strictly to the adapter driving the primary active desktop output.
 /// Sharing this single device between DXGI Desktop Duplication and DirectComposition guarantees
@@ -112,13 +113,31 @@ impl GpuContext {
             let device = device.unwrap();
             let context = context.unwrap();
             let dxgi_device: IDXGIDevice = device.cast()?;
+            if let Ok(dxgi1) = dxgi_device.cast::<IDXGIDevice1>() {
+                let _ = dxgi1.SetMaximumFrameLatency(1);
+            }
+            // Request Windows 10+ WDDM Absolute Priority Mode (bit 30 = 0x4000_0000, level 19)
+            // when elevated so tiny 1-quad WinFlow frames preempt heavy Chromium/Electron
+            // SW_RESTORE GPU bursts on shared Intel UHD graphics while staying below DWM's
+            // hard-realtime band. Falls back to relative priority 5 if non-elevated/unsupported.
+            const DXGI_GPU_PRIORITY_ABSOLUTE_LEVEL_19: i32 = 0x4000_0000 | 19;
+            if dxgi_device
+                .SetGPUThreadPriority(DXGI_GPU_PRIORITY_ABSOLUTE_LEVEL_19)
+                .is_err()
+            {
+                let _ = dxgi_device.SetGPUThreadPriority(5);
+            }
 
+            use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+            let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            let refresh = if EnumDisplaySettingsW(windows::core::PCWSTR(odesc.DeviceName.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
+                && (24..=1000).contains(&mode.dmDisplayFrequency) { mode.dmDisplayFrequency } else { 60 };
             let r = odesc.DesktopCoordinates;
             let monitor = MonitorInfo {
                 rect: RectPx::new(r.left, r.top, r.right, r.bottom),
                 width: (r.right - r.left) as u32,
                 height: (r.bottom - r.top) as u32,
-                refresh_hz: 60,
+                refresh_hz: refresh,
             };
 
             Ok(Self {
@@ -130,6 +149,18 @@ impl GpuContext {
                 dxgi_device,
                 monitor,
             })
+        }
+    }
+
+    /// Release cached DXGI/driver staging memory and trim process working set when idle.
+    pub fn trim_memory(&self) {
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+            if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }
 }

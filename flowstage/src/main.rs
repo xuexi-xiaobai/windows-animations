@@ -9,6 +9,7 @@ mod icon_loader;
 mod input_hook;
 mod layout;
 mod render;
+mod taskbar;
 mod tray;
 mod types;
 mod window_enum;
@@ -21,24 +22,27 @@ use config::FlowStageConfig;
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use gpu::GpuContext;
 use icon_loader::IconLoader;
-use render::overlay::OverlayWindow;
-use render::pipeline::RenderPipeline;
+use render::overlay::{ActiveSurface, OverlayWindow};
+use render::pipeline::{should_use_half_res_transient_ex, RenderPipeline};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use taskbar::TaskbarBridge;
 use tray::TrayIcon;
 use types::{
-    AnimatorAction, AppId, GpuTexture, HitTarget, HwndKey, InputEvent, OverlayMode,
-    TextureProvider, TrayCommand,
+    AnimatorAction, AppId, GpuTexture, HwndKey, InputEvent, OverlayMode, RectPx, TextureProvider,
+    TrayCommand,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, RPC_E_CHANGED_MODE, WAIT_FAILED,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE, INFINITE,
+    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE,
+    INFINITE,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -54,6 +58,8 @@ struct CliArgs {
     install_autostart: bool,
     uninstall_autostart: bool,
     no_elevate: bool,
+    trace: bool,
+    audit_events: bool,
     config_path: Option<PathBuf>,
 }
 
@@ -65,6 +71,8 @@ impl CliArgs {
             install_autostart: false,
             uninstall_autostart: false,
             no_elevate: false,
+            trace: false,
+            audit_events: false,
             config_path: None,
         };
         let mut args = std::env::args().skip(1);
@@ -75,6 +83,8 @@ impl CliArgs {
                 "--install-autostart" => out.install_autostart = true,
                 "--uninstall-autostart" => out.uninstall_autostart = true,
                 "--no-elevate" => out.no_elevate = true,
+                "--trace" => out.trace = true,
+                "--audit-events" => out.audit_events = true,
                 "--config" => {
                     if let Some(p) = args.next() {
                         out.config_path = Some(PathBuf::from(p));
@@ -114,6 +124,10 @@ impl<'a> TextureProvider for FrameTextures<'a> {
         self.capture
             .wallpaper_texture()
             .or_else(|| self.capture.desktop_backdrop())
+    }
+
+    fn backdrop_generation(&self) -> u64 {
+        self.capture.backdrop_generation()
     }
 
     fn window_texture(&self, hwnd: HwndKey) -> Option<&GpuTexture> {
@@ -286,7 +300,7 @@ fn main() {
 
     let autostart_enabled = autostart::is_autostart_enabled();
 
-    let gpu = match GpuContext::new_for_primary_monitor() {
+    let mut gpu = match GpuContext::new_for_primary_monitor() {
         Ok(g) => g,
         Err(e) => {
             eprintln!("[flowstage] Failed to initialize GPU context: {e}");
@@ -312,7 +326,64 @@ fn main() {
     spawn_wakeup_relay("flowstage-input-relay", hook_raw_rx, input_tx.clone(), wakeup_raw);
     spawn_wakeup_relay("flowstage-tray-relay", tray_raw_rx, tray_tx, wakeup_raw);
 
+    let audit_thread = if cli.audit_events {
+        let audit_tx = input_tx.clone();
+        let audit_stop_raw = ui_stop_raw;
+        let audit_wakeup_raw = wakeup_raw;
+        std::thread::Builder::new()
+            .name("flowstage-audit-events".to_string())
+            .spawn(move || unsafe {
+                let Ok(ev_wt) = CreateEventW(None, false, false, w!("Local\\FlowStageAuditWinTab"))
+                else {
+                    return;
+                };
+                let Ok(ev_at) = CreateEventW(None, false, false, w!("Local\\FlowStageAuditAltTab"))
+                else {
+                    let _ = CloseHandle(ev_wt);
+                    return;
+                };
+                let Ok(ev_cancel) =
+                    CreateEventW(None, false, false, w!("Local\\FlowStageAuditCancel"))
+                else {
+                    let _ = CloseHandle(ev_wt);
+                    let _ = CloseHandle(ev_at);
+                    return;
+                };
+                let handles = [
+                    HANDLE(audit_stop_raw as *mut core::ffi::c_void),
+                    ev_wt,
+                    ev_at,
+                    ev_cancel,
+                ];
+                loop {
+                    let wait = WaitForMultipleObjects(&handles, false, INFINITE);
+                    if wait == WAIT_OBJECT_0 || wait == WAIT_FAILED {
+                        break;
+                    }
+                    let idx = wait.0.saturating_sub(WAIT_OBJECT_0.0);
+                    let ev = match idx {
+                        1 => Some(InputEvent::WinTabTrigger),
+                        2 => Some(InputEvent::AltTabTrigger { reverse: false }),
+                        3 => Some(InputEvent::Cancel),
+                        _ => None,
+                    };
+                    if let Some(ev) = ev {
+                        let _ = audit_tx.send(ev);
+                        signal_event(audit_wakeup_raw);
+                    }
+                }
+                let _ = CloseHandle(ev_wt);
+                let _ = CloseHandle(ev_at);
+                let _ = CloseHandle(ev_cancel);
+            })
+            .ok()
+    } else {
+        None
+    };
+
     // Spawn dedicated high-responsiveness UI thread owning WH_KEYBOARD_LL + TrayIcon + WinEventHook.
+    let taskbar = TaskbarBridge::new();
+    let ui_taskbar_hit_map = taskbar.hit_map();
     let ui_overlay_active = Arc::clone(&overlay_active);
     let ui_enabled = Arc::clone(&enabled_flag);
     let ui_overlay_hwnd = Arc::clone(&overlay_hwnd_atomic);
@@ -329,6 +400,7 @@ fn main() {
                 ui_overlay_active,
                 ui_enabled,
                 ui_hotkeys,
+                ui_taskbar_hit_map,
             ) {
                 Ok(h) => Some(h),
                 Err(e) => {
@@ -376,6 +448,11 @@ fn main() {
                         }
                         UiThreadCommand::UpdateConfig(new_cfg) => {
                             ui_config = new_cfg;
+                        }
+                        UiThreadCommand::UpdateWorkRect(rect) => {
+                            if let Some(h) = &hook_handle {
+                                h.update_work_rect(rect);
+                            }
                         }
                     }
                 }
@@ -440,16 +517,26 @@ fn main() {
     capture.set_desktop_surface_refresh_secs(config.performance.desktop_surface_refresh_secs);
     capture.prewarm_desktop_surface_async(&gpu);
     let mut icons = IconLoader::new();
+    // Pre-warm currently open app icons asynchronously off the main thread so the first
+    // Win+Tab / Alt+Tab never stalls 100+ ms on Shell COM / disk icon extraction.
+    let initial_groups = window_enum::enumerate_app_groups(&config, Some(overlay.hwnd()));
+    icons.prewarm_groups_async(&initial_groups);
     let mut app_order = window_enum::AppOrderTracker::new();
     let mut animator = Animator::new(gpu.monitor, config.clone());
     gpu.trim_memory();
 
     let wait_handles = [shutdown_event.0, wakeup_event.0];
+    let mut frame_period = Duration::from_secs_f64(1.0 / gpu.monitor.refresh_hz.max(30) as f64);
     let mut last_tick = Instant::now();
     let mut last_live_refresh = Instant::now();
     let mut needs_redraw = false;
+    let mut last_scene_animating = false;
+    let mut dissolve_frame_frozen = false;
     let mut idle_since: Option<Instant> = None;
-    let mut idle_trimmed = true;
+    let mut idle_trimmed = false;
+    let mut startup_trim_pending = true;
+    let mut anim_burst_start: Option<Instant> = None;
+    let mut anim_burst_frames: u32 = 0;
 
     loop {
         // Pump any pending Win32 messages for our overlay window (mouse move/click/wheel).
@@ -463,14 +550,32 @@ fn main() {
 
         let now = Instant::now();
         let mut skip_frame_tick = false;
+        if overlay.take_bounds_dirty()
+            && sync_monitor_state(
+                &mut gpu,
+                &mut overlay,
+                &mut pipeline,
+                &mut capture,
+                &mut animator,
+                &ui_cmd_tx,
+                ui_wakeup_raw,
+                &mut frame_period,
+                true,
+            )
+            && animator.is_visible()
+        {
+            dissolve_frame_frozen = false;
+            needs_redraw = true;
+        }
 
         // 1. Process tray commands.
         let mut should_exit = false;
         while let Ok(cmd) = tray_rx.try_recv() {
             match cmd {
                 TrayCommand::TriggerAltTab => {
+                    startup_trim_pending = false;
                     open_session_alt_tab(
-                        &gpu,
+                        &mut gpu,
                         &config,
                         &mut overlay,
                         &mut pipeline,
@@ -480,21 +585,29 @@ fn main() {
                         &fg_app_rx,
                         &mut animator,
                         &overlay_active,
+                        &taskbar,
+                        &ui_cmd_tx,
+                        ui_wakeup_raw,
+                        &mut frame_period,
                         false,
                         true, // Opened from tray -> locked so user can browse freely with mouse
                         now,
                     );
                     let now_after = Instant::now();
-                    last_tick = now_after;
+                    last_tick = now_after.checked_sub(frame_period).unwrap_or(now_after);
                     last_live_refresh = now_after;
+                    last_scene_animating = animator.is_visible();
+                    capture.set_async_capture_paused(last_scene_animating);
+                    dissolve_frame_frozen = false;
                     needs_redraw = false;
                     skip_frame_tick = true;
                     idle_since = None;
                     idle_trimmed = false;
                 }
                 TrayCommand::TriggerMissionControl => {
+                    startup_trim_pending = false;
                     open_session_mission_control(
-                        &gpu,
+                        &mut gpu,
                         &config,
                         &mut overlay,
                         &mut pipeline,
@@ -502,11 +615,20 @@ fn main() {
                         &mut icons,
                         &mut animator,
                         &overlay_active,
+                        &taskbar,
+                        &ui_cmd_tx,
+                        ui_wakeup_raw,
+                        &mut frame_period,
                         now,
                     );
                     let now_after = Instant::now();
-                    last_tick = now_after;
+                    last_tick = now_after.checked_sub(frame_period).unwrap_or(now_after);
                     last_live_refresh = now_after;
+                    last_scene_animating = animator.is_visible();
+                    let mc_needs_initial =
+                        capture.has_pending_missing_textures(animator.current_groups());
+                    capture.set_async_capture_paused(last_scene_animating && !mc_needs_initial);
+                    dissolve_frame_frozen = false;
                     needs_redraw = false;
                     skip_frame_tick = true;
                     idle_since = None;
@@ -592,6 +714,23 @@ fn main() {
                         }
                     }
                 }
+                TrayCommand::WorkAreaMaybeChanged => {
+                    if sync_monitor_state(
+                        &mut gpu,
+                        &mut overlay,
+                        &mut pipeline,
+                        &mut capture,
+                        &mut animator,
+                        &ui_cmd_tx,
+                        ui_wakeup_raw,
+                        &mut frame_period,
+                        true,
+                    ) && animator.is_visible()
+                    {
+                        dissolve_frame_frozen = false;
+                        needs_redraw = true;
+                    }
+                }
                 TrayCommand::Exit => {
                     should_exit = true;
                     break;
@@ -602,15 +741,31 @@ fn main() {
             break;
         }
 
-        // 2. Process keyboard & pointer input events.
+        // 2. Process keyboard & pointer input events (coalescing consecutive PointerMove bursts).
+        let mut pending_move: Option<(f32, f32)> = None;
         while let Ok(ev) = input_rx.try_recv() {
+            if let InputEvent::PointerMove { x, y } = ev {
+                pending_move = Some((x, y));
+                continue;
+            }
+            if let Some((mx, my)) = pending_move.take() {
+                if animator.is_visible() {
+                    let (over_interactive, changed) =
+                        animator.handle_pointer_move(mx, my, Instant::now());
+                    overlay.set_pointer_cursor(over_interactive);
+                    if changed {
+                        needs_redraw = true;
+                    }
+                }
+            }
             let current_mode = animator.mode();
             match ev {
                 InputEvent::AltTabTrigger { reverse }
                     if matches!(current_mode, OverlayMode::Hidden | OverlayMode::MissionControl) =>
                 {
+                    startup_trim_pending = false;
                     open_session_alt_tab(
-                        &gpu,
+                        &mut gpu,
                         &config,
                         &mut overlay,
                         &mut pipeline,
@@ -620,13 +775,20 @@ fn main() {
                         &fg_app_rx,
                         &mut animator,
                         &overlay_active,
+                        &taskbar,
+                        &ui_cmd_tx,
+                        ui_wakeup_raw,
+                        &mut frame_period,
                         reverse,
                         false, // Option A: hold Alt, hover icon to expand above, Space to lock
                         now,
                     );
                     let now_after = Instant::now();
-                    last_tick = now_after;
+                    last_tick = now_after.checked_sub(frame_period).unwrap_or(now_after);
                     last_live_refresh = now_after;
+                    last_scene_animating = animator.is_visible();
+                    capture.set_async_capture_paused(last_scene_animating);
+                    dissolve_frame_frozen = false;
                     needs_redraw = false;
                     skip_frame_tick = true;
                     idle_since = None;
@@ -635,8 +797,9 @@ fn main() {
                 InputEvent::WinTabTrigger
                     if !matches!(current_mode, OverlayMode::MissionControl) =>
                 {
+                    startup_trim_pending = false;
                     open_session_mission_control(
-                        &gpu,
+                        &mut gpu,
                         &config,
                         &mut overlay,
                         &mut pipeline,
@@ -644,11 +807,20 @@ fn main() {
                         &mut icons,
                         &mut animator,
                         &overlay_active,
+                        &taskbar,
+                        &ui_cmd_tx,
+                        ui_wakeup_raw,
+                        &mut frame_period,
                         now,
                     );
                     let now_after = Instant::now();
-                    last_tick = now_after;
+                    last_tick = now_after.checked_sub(frame_period).unwrap_or(now_after);
                     last_live_refresh = now_after;
+                    last_scene_animating = animator.is_visible();
+                    let mc_needs_initial =
+                        capture.has_pending_missing_textures(animator.current_groups());
+                    capture.set_async_capture_paused(last_scene_animating && !mc_needs_initial);
+                    dissolve_frame_frozen = false;
                     needs_redraw = false;
                     skip_frame_tick = true;
                     idle_since = None;
@@ -657,11 +829,6 @@ fn main() {
                 other => {
                     if animator.is_visible() {
                         let ev_now = Instant::now();
-                        if let InputEvent::PointerMove { x, y } = other {
-                            let over_interactive =
-                                !matches!(animator.hit_test(x, y), HitTarget::Backdrop);
-                            overlay.set_pointer_cursor(over_interactive);
-                        }
                         let action = animator.handle_input(other, ev_now);
                         handle_animator_action(
                             action,
@@ -670,10 +837,22 @@ fn main() {
                             &mut app_order,
                             &gpu,
                             &mut overlay,
+                            &capture,
+                            &taskbar,
                             &overlay_active,
                         );
                         needs_redraw = animator.is_visible();
                     }
+                }
+            }
+        }
+        if let Some((mx, my)) = pending_move.take() {
+            if animator.is_visible() {
+                let (over_interactive, changed) =
+                    animator.handle_pointer_move(mx, my, Instant::now());
+                overlay.set_pointer_cursor(over_interactive);
+                if changed {
+                    needs_redraw = true;
                 }
             }
         }
@@ -685,17 +864,32 @@ fn main() {
         // 3. When hidden, trim GPU/capture/swapchain buffers after configured idle delay
         //    (unless `idle_trim_delay_secs == 0` to keep warm), then sleep with 0% CPU/GPU.
         if !animator.is_visible() {
+            last_scene_animating = false;
             let wait_timeout_ms = if config.performance.idle_trim_delay_secs == 0 || idle_trimmed {
                 INFINITE
             } else {
-                let idle_trim_delay = Duration::from_secs(config.performance.idle_trim_delay_secs);
+                let idle_trim_delay = if startup_trim_pending {
+                    Duration::from_secs(config.performance.idle_trim_delay_secs.min(3))
+                } else {
+                    Duration::from_secs(config.performance.idle_trim_delay_secs)
+                };
                 let start = *idle_since.get_or_insert_with(Instant::now);
                 let elapsed = start.elapsed();
                 if elapsed >= idle_trim_delay {
+                    if startup_trim_pending {
+                        let _ = capture.poll_desktop_surface_only(&gpu);
+                        let _ = icons.poll_async_uploads(&gpu.device);
+                        startup_trim_pending = false;
+                    }
                     capture.trim_idle_resources();
                     pipeline.trim_idle_resources();
+                    // Keep compact GPU icon textures warm across idle trims (~1-2 MB) to avoid a
+                    // 130ms Shell COM disk stall on cold Win+Tab/Alt+Tab wake.
                     overlay.shrink_for_idle(&gpu);
                     gpu.trim_memory();
+                    if cli.trace {
+                        eprintln!("flowstage: idle trim done");
+                    }
                     idle_trimmed = true;
                     INFINITE
                 } else {
@@ -721,20 +915,28 @@ fn main() {
         drain_external_foreground(&fg_app_rx, &mut app_order);
         let is_exiting = animator.is_exiting();
         let live_hwnds = animator.active_live_preview_hwnds();
-        if !live_hwnds.is_empty() {
-            let (poll_ms, async_ms) = match animator.mode() {
-                OverlayMode::AltTab { .. } => (16u64, 50u64),
-                OverlayMode::MissionControl => (16u64, 120u64),
-                OverlayMode::Hidden => (33u64, 120u64),
+        let alt_tab_needs_initial_preview = matches!(animator.mode(), OverlayMode::AltTab { .. })
+            && !is_exiting
+            && live_hwnds.iter().any(|h| !capture.has_window_texture(*h));
+        if !live_hwnds.is_empty()
+            && !is_exiting
+            && (!last_scene_animating || alt_tab_needs_initial_preview)
+        {
+            let (poll_ms, async_ms, allow_pw) = match animator.mode() {
+                OverlayMode::AltTab { .. } => (16u64, 50u64, true),
+                OverlayMode::MissionControl => (16u64, 120u64, true),
+                OverlayMode::Hidden => (33u64, 120u64, true),
             };
-            if now.duration_since(last_live_refresh) >= Duration::from_millis(poll_ms) {
+            if alt_tab_needs_initial_preview
+                || now.duration_since(last_live_refresh) >= Duration::from_millis(poll_ms)
+            {
                 last_live_refresh = now;
                 if capture.refresh_live_windows_ex(
                     &gpu,
                     animator.current_groups(),
                     &live_hwnds,
                     async_ms,
-                    !is_exiting,
+                    allow_pw,
                     animator.active_exit_activated_hwnd(),
                     now,
                 ) {
@@ -743,14 +945,34 @@ fn main() {
             }
         }
 
-        if !is_exiting && capture.poll_async_uploads(&gpu) {
+        if !last_scene_animating && !is_exiting {
+            capture.maybe_refresh_desktop_surface_async(&gpu, now);
+        }
+        if icons.poll_async_uploads(&gpu.device) {
             needs_redraw = true;
+        }
+        let mc_needs_initial_captures = matches!(animator.mode(), OverlayMode::MissionControl)
+            && !is_exiting
+            && capture.has_pending_missing_textures(animator.current_groups());
+        if !is_exiting {
+            let uploaded = if !last_scene_animating || alt_tab_needs_initial_preview {
+                capture.poll_async_uploads(&gpu)
+            } else if mc_needs_initial_captures {
+                capture.poll_async_uploads_budgeted(&gpu, 2)
+            } else {
+                false
+            };
+            if uploaded {
+                needs_redraw = true;
+            }
         }
 
         let dt_sec = now.duration_since(last_tick).as_secs_f32().clamp(0.0, 0.05);
         last_tick = now;
 
         let (scene, action) = animator.tick(dt_sec, now);
+        let already_hidden_by_action =
+            matches!(action, AnimatorAction::Hidden | AnimatorAction::HiddenAndRestore(_));
         handle_animator_action(
             action,
             animator.is_visible(),
@@ -758,29 +980,168 @@ fn main() {
             &mut app_order,
             &gpu,
             &mut overlay,
+            &capture,
+            &taskbar,
             &overlay_active,
         );
 
         if !scene.should_be_visible {
-            overlay.set_pointer_cursor(false);
-            overlay.set_interactive(false);
-            overlay_active.store(false, Ordering::Release);
-            let _ = overlay.clear_and_present_transparent(&gpu);
+            if let Some(start) = anim_burst_start.take() {
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                let fps = if ms > 0.0 {
+                    anim_burst_frames as f64 / (ms / 1000.0)
+                } else {
+                    0.0
+                };
+                if cli.trace {
+                    eprintln!(
+                        "flowstage: animation burst done frames={anim_burst_frames} elapsed={ms:.1}ms effective_fps={fps:.1}"
+                    );
+                }
+                anim_burst_frames = 0;
+            }
+            last_scene_animating = false;
+            dissolve_frame_frozen = false;
+            if !already_hidden_by_action {
+                overlay.set_pointer_cursor(false);
+                overlay.set_interactive(false);
+                overlay_active.store(false, Ordering::Release);
+                capture.cancel_pending_async_captures();
+                taskbar.clear_targets();
+                let _ = overlay.clear_and_present_transparent(&gpu);
+            }
             needs_redraw = false;
             continue;
         }
 
-        if needs_redraw || scene.is_animating {
-            if let Ok(back_buffer) = overlay.back_buffer() {
-                let frame_tex = FrameTextures {
-                    capture: &capture,
-                    icons: &icons,
-                };
-                if let Err(e) = pipeline.render_scene(&gpu, &back_buffer, &scene, &frame_tex) {
-                    eprintln!("[flowstage] render_scene error: {e}");
+        if scene.is_animating && anim_burst_start.is_none() {
+            anim_burst_start = Some(Instant::now());
+            anim_burst_frames = 0;
+        } else if !scene.is_animating {
+            if let Some(start) = anim_burst_start.take() {
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                let fps = if ms > 0.0 {
+                    anim_burst_frames as f64 / (ms / 1000.0)
                 } else {
-                    overlay.set_opacity(scene.overlay_opacity);
-                    let _ = overlay.present(true);
+                    0.0
+                };
+                if cli.trace {
+                    eprintln!(
+                        "flowstage: animation burst done frames={anim_burst_frames} elapsed={ms:.1}ms effective_fps={fps:.1}"
+                    );
+                }
+                anim_burst_frames = 0;
+            }
+        }
+
+        let was_animating = last_scene_animating;
+        last_scene_animating = scene.is_animating;
+        let mc_still_missing = matches!(scene.mode, OverlayMode::MissionControl)
+            && !animator.is_exiting()
+            && capture.has_pending_missing_textures(animator.current_groups());
+        let pause_async_capture = (scene.allow_half_res_motion && !mc_still_missing)
+            || (matches!(scene.mode, OverlayMode::AltTab { .. })
+                && scene.is_animating
+                && !alt_tab_needs_initial_preview);
+        capture.set_async_capture_paused(pause_async_capture);
+        let (native_w, native_h) = overlay.surface_size();
+        let target_surface = if should_use_half_res_transient_ex(
+            &scene,
+            native_w,
+            native_h,
+            animator.is_exiting(),
+        ) {
+            ActiveSurface::Motion
+        } else {
+            ActiveSurface::Native
+        };
+        // Guarantee we always snap back to crisp native resolution as soon as full-screen flight
+        // ends or springs settle.
+        if (was_animating && !scene.is_animating)
+            || (overlay.active_surface() == ActiveSurface::Motion
+                && target_surface == ActiveSurface::Native)
+        {
+            needs_redraw = true;
+        }
+        if scene.overlay_opacity >= 0.999 {
+            dissolve_frame_frozen = false;
+        }
+        if needs_redraw || scene.is_animating {
+            let is_mc_exit_dissolve = scene.mode == OverlayMode::MissionControl
+                && scene.overlay_opacity < 0.999;
+            if is_mc_exit_dissolve && dissolve_frame_frozen {
+                // Cards have already reached origin_rect and the static native-res handoff frame is
+                // presented on native_swap_chain: drive the 110ms fade purely via DComp opacity
+                // without re-rendering or calling Present(0) on a full-screen 2560x1528 surface.
+                let t0 = Instant::now();
+                overlay.set_opacity(scene.overlay_opacity);
+                let commit_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if scene.is_animating {
+                    anim_burst_frames += 1;
+                    let frame_crossed_vblank = t0.elapsed() >= frame_period;
+                    let t2 = Instant::now();
+                    if !frame_crossed_vblank {
+                        OverlayWindow::wait_for_vblank(&gpu.output);
+                    }
+                    let flush_ms = t2.elapsed().as_secs_f64() * 1000.0;
+                    if cli.trace && (commit_ms > 3.5 || flush_ms > 7.5) {
+                        eprintln!(
+                            "flowstage: SlowFrame render_ms=0.00 present_ms={commit_ms:.2} flush_ms={flush_ms:.2}"
+                        );
+                    }
+                }
+            } else {
+                if let Ok(back_buffer) = overlay.back_buffer_for(target_surface) {
+                    let frame_tex = FrameTextures {
+                        capture: &capture,
+                        icons: &icons,
+                    };
+                    let logical_size = if target_surface == ActiveSurface::Motion {
+                        Some((native_w, native_h))
+                    } else {
+                        None
+                    };
+                    let t0 = Instant::now();
+                    if let Err(e) = pipeline.render_scene_with_logical_size(
+                        &gpu,
+                        &back_buffer,
+                        logical_size,
+                        &scene,
+                        &frame_tex,
+                    ) {
+                        eprintln!("[flowstage] render_scene error: {e}");
+                    } else {
+                        let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let t1 = Instant::now();
+                        let _ = overlay.present_and_commit_surface(
+                            &gpu,
+                            target_surface,
+                            scene.overlay_opacity,
+                            false,
+                        );
+                        let present_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                        if is_mc_exit_dissolve {
+                            dissolve_frame_frozen = true;
+                        }
+                        if scene.is_animating {
+                            anim_burst_frames += 1;
+                            let frame_crossed_vblank = t0.elapsed() >= frame_period;
+                            let t2 = Instant::now();
+                            if !frame_crossed_vblank {
+                                OverlayWindow::wait_for_vblank(&gpu.output);
+                            }
+                            let flush_ms = t2.elapsed().as_secs_f64() * 1000.0;
+                    if cli.trace && (render_ms > 3.5 || present_ms > 2.5 || flush_ms > 7.5) {
+                    eprintln!(
+                        "flowstage: SlowFrame surf={} cards={} op={:.2} blur={:.3} render_ms={render_ms:.2} present_ms={present_ms:.2} flush_ms={flush_ms:.2}",
+                        if target_surface == ActiveSurface::Motion { "M" } else { "N" },
+                        scene.window_cards.len(),
+                        scene.overlay_opacity,
+                        scene.blur_strength
+                    );
+                }
+                        }
+                    }
                 }
             }
             needs_redraw = false;
@@ -800,6 +1161,9 @@ fn main() {
     overlay.set_interactive(false);
     let _ = overlay.clear_and_present_transparent(&gpu);
     signal_event(ui_stop_raw);
+    if let Some(t) = audit_thread {
+        let _ = t.join();
+    }
     if let Some(t) = ui_thread {
         let _ = t.join();
     }
@@ -811,6 +1175,49 @@ enum UiThreadCommand {
     SetPaused(bool),
     SetAutoStart(bool),
     UpdateConfig(FlowStageConfig),
+    UpdateWorkRect(RectPx),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_monitor_state(
+    gpu: &mut GpuContext,
+    overlay: &mut OverlayWindow,
+    pipeline: &mut RenderPipeline,
+    capture: &mut CaptureManager,
+    animator: &mut Animator,
+    ui_cmd_tx: &Sender<UiThreadCommand>,
+    ui_wakeup_raw: isize,
+    frame_period: &mut Duration,
+    prewarm_bg_if_hidden: bool,
+) -> bool {
+    let prev = gpu.monitor;
+    if !gpu.refresh_monitor_info() {
+        return false;
+    }
+    let curr = gpu.monitor;
+    let rect_changed = prev.rect != curr.rect;
+    let work_rect_changed = prev.work_rect != curr.work_rect;
+    let overlay_rect = if curr.work_rect.is_valid() {
+        curr.work_rect
+    } else {
+        curr.rect
+    };
+
+    if overlay.sync_rect(gpu, overlay_rect) {
+        pipeline.invalidate_backbuffer_rtvs();
+    }
+    capture.handle_monitor_change(rect_changed, work_rect_changed);
+    if prewarm_bg_if_hidden && !animator.is_visible() && (rect_changed || work_rect_changed) {
+        capture.prewarm_desktop_surface_async(gpu);
+    }
+    animator.set_monitor(curr);
+    *frame_period = Duration::from_secs_f64(1.0 / curr.refresh_hz.max(30) as f64);
+
+    if work_rect_changed || rect_changed {
+        let _ = ui_cmd_tx.try_send(UiThreadCommand::UpdateWorkRect(overlay_rect));
+        signal_event(ui_wakeup_raw);
+    }
+    true
 }
 
 /// Render, present, and synchronize Frame 0 before revealing the overlay so a cold-resized
@@ -826,7 +1233,15 @@ fn render_and_present_frame0(
     mode_label: &str,
     now: Instant,
 ) {
+    let f0_t0 = Instant::now();
+    if overlay.is_shrunk() {
+        pipeline.invalidate_backbuffer_rtvs();
+    }
     let cold_resized = overlay.ensure_full_size(gpu).unwrap_or(false);
+    if cold_resized {
+        let (nw, nh) = overlay.surface_size();
+        pipeline.prewarm_motion_targets(gpu, nw, nh);
+    }
     let (frame0, _) = animator.tick(0.0, now);
     if frame0.should_be_visible {
         if let Ok(back_buffer) = overlay.back_buffer() {
@@ -835,20 +1250,29 @@ fn render_and_present_frame0(
                 eprintln!("[flowstage] render_scene {mode_label} frame0 error: {e}");
                 let _ = overlay.clear_and_present_transparent(gpu);
             } else {
-                overlay.set_opacity(frame0.overlay_opacity);
-                let _ = overlay.present(false);
+                let _ = overlay.present_and_commit_surface(
+                    gpu,
+                    ActiveSurface::Native,
+                    frame0.overlay_opacity,
+                    false,
+                );
             }
             overlay.commit_frame0_and_sync(gpu, cold_resized);
         }
     } else if cold_resized {
         let _ = overlay.clear_and_present_transparent(gpu);
+        overlay.set_active_surface(ActiveSurface::Native);
         overlay.commit_frame0_and_sync(gpu, cold_resized);
     }
+    eprintln!(
+        "flowstage: frame0 mode={mode_label} cold={cold_resized} elapsed={:.2}ms",
+        f0_t0.elapsed().as_secs_f64() * 1000.0
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
 fn open_session_alt_tab(
-    gpu: &GpuContext,
+    gpu: &mut GpuContext,
     config: &FlowStageConfig,
     overlay: &mut OverlayWindow,
     pipeline: &mut RenderPipeline,
@@ -858,10 +1282,25 @@ fn open_session_alt_tab(
     fg_app_rx: &Receiver<(AppId, Instant)>,
     animator: &mut Animator,
     overlay_active: &Arc<AtomicBool>,
+    taskbar: &TaskbarBridge,
+    ui_cmd_tx: &Sender<UiThreadCommand>,
+    ui_wakeup_raw: isize,
+    frame_period: &mut Duration,
     reverse: bool,
     locked: bool,
     now: Instant,
 ) {
+    sync_monitor_state(
+        gpu,
+        overlay,
+        pipeline,
+        capture,
+        animator,
+        ui_cmd_tx,
+        ui_wakeup_raw,
+        frame_period,
+        false,
+    );
     drain_external_foreground(fg_app_rx, app_order);
 
     let groups = window_enum::enumerate_app_groups(config, Some(overlay.hwnd()));
@@ -870,13 +1309,16 @@ fn open_session_alt_tab(
     }
 
     let (ordered_groups, fg_app, prev_app) = app_order.stabilize(groups);
+    taskbar.request_refresh_with_groups(ordered_groups.clone());
 
     let valid_hwnds: Vec<HwndKey> = ordered_groups
         .iter()
         .flat_map(|g| g.windows.iter().map(|w| w.hwnd))
         .collect();
     capture.evict_closed(&valid_hwnds);
-    let _ = capture.capture_desktop_and_visible(gpu, &ordered_groups);
+    // Alt+Tab initially renders only the frosted glass icon HUD; avoid cropping or enqueuing
+    // PrintWindow for every background window unless the user expands a hover preview tray.
+    capture.capture_desktop_backdrop_only(gpu);
     icons.preload_groups(&gpu.device, &ordered_groups);
 
     animator.open_alt_tab_ordered(ordered_groups, fg_app, prev_app, reverse, locked, now);
@@ -913,7 +1355,7 @@ fn filter_non_minimized_groups(groups: Vec<types::AppGroup>) -> Vec<types::AppGr
 
 #[allow(clippy::too_many_arguments)]
 fn open_session_mission_control(
-    gpu: &GpuContext,
+    gpu: &mut GpuContext,
     config: &FlowStageConfig,
     overlay: &mut OverlayWindow,
     pipeline: &mut RenderPipeline,
@@ -921,24 +1363,42 @@ fn open_session_mission_control(
     icons: &mut IconLoader,
     animator: &mut Animator,
     overlay_active: &Arc<AtomicBool>,
+    taskbar: &TaskbarBridge,
+    ui_cmd_tx: &Sender<UiThreadCommand>,
+    ui_wakeup_raw: isize,
+    frame_period: &mut Duration,
     now: Instant,
 ) {
+    sync_monitor_state(
+        gpu,
+        overlay,
+        pipeline,
+        capture,
+        animator,
+        ui_cmd_tx,
+        ui_wakeup_raw,
+        frame_period,
+        false,
+    );
     let raw_groups = window_enum::enumerate_app_groups(config, Some(overlay.hwnd()));
     let valid_hwnds: Vec<HwndKey> = raw_groups
         .iter()
         .flat_map(|g| g.windows.iter().map(|w| w.hwnd))
         .collect();
+    let taskbar_groups = raw_groups.clone();
 
     let groups = filter_non_minimized_groups(raw_groups);
     if groups.is_empty() {
         return;
     }
+    taskbar.request_refresh_with_groups(taskbar_groups);
 
     let open_hwnds: Vec<HwndKey> = groups
         .iter()
         .flat_map(|g| g.windows.iter().map(|w| w.hwnd))
         .collect();
     capture.evict_closed(&valid_hwnds);
+    capture.set_async_capture_paused(false);
     let desktop_visible_hwnds = capture.capture_desktop_and_visible(gpu, &groups);
     capture.wait_initial_captures(gpu, &open_hwnds, config.performance.initial_capture_wait_ms);
     let missing_visible: Vec<HwndKey> = desktop_visible_hwnds
@@ -952,7 +1412,10 @@ fn open_session_mission_control(
             config.performance.visible_capture_wait_ms,
         );
     }
-    icons.preload_groups(&gpu.device, &groups);
+    // Badges have alpha == 0.0 on Mission Control Frame 0, so upload any already-warmed icons
+    // immediately and extract missing ones asynchronously off the main thread.
+    let _ = icons.poll_async_uploads(&gpu.device);
+    icons.prewarm_groups_async(&groups);
 
     animator.open_mission_control(groups, now);
 
@@ -973,6 +1436,7 @@ fn open_session_mission_control(
     overlay.set_interactive(true);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_animator_action(
     action: AnimatorAction,
     animator_still_visible: bool,
@@ -980,6 +1444,8 @@ fn handle_animator_action(
     app_order: &mut window_enum::AppOrderTracker,
     gpu: &GpuContext,
     overlay: &mut OverlayWindow,
+    capture: &CaptureManager,
+    taskbar: &TaskbarBridge,
     overlay_active: &Arc<AtomicBool>,
 ) {
     match action {
@@ -996,6 +1462,8 @@ fn handle_animator_action(
                 overlay.set_pointer_cursor(false);
                 overlay.set_interactive(false);
                 overlay_active.store(false, Ordering::Release);
+                capture.cancel_pending_async_captures();
+                taskbar.clear_targets();
                 let _ = window_enum::activate_window(hwnd);
                 let _ = overlay.clear_and_present_transparent(gpu);
             } else {
@@ -1006,7 +1474,25 @@ fn handle_animator_action(
             overlay.set_pointer_cursor(false);
             overlay.set_interactive(false);
             overlay_active.store(false, Ordering::Release);
+            capture.cancel_pending_async_captures();
+            taskbar.clear_targets();
             let _ = overlay.clear_and_present_transparent(gpu);
+        }
+        AnimatorAction::HiddenAndRestore(hwnd) => {
+            if let Some(app_id) = groups
+                .iter()
+                .find(|g| g.windows.iter().any(|w| w.hwnd == hwnd))
+                .map(|g| g.app_id.clone())
+            {
+                app_order.record_activation(app_id, Instant::now());
+            }
+            overlay.set_pointer_cursor(false);
+            overlay.set_interactive(false);
+            overlay_active.store(false, Ordering::Release);
+            capture.cancel_pending_async_captures();
+            taskbar.clear_targets();
+            let _ = overlay.clear_and_present_transparent(gpu);
+            let _ = window_enum::activate_window(hwnd);
         }
     }
 }

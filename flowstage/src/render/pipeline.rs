@@ -1,31 +1,36 @@
 //! [Hydrogen-5] Multi-pass D3D11 + HLSL render pipeline (Separable Gaussian frosted blur, SDF cards, glass HUD).
 #![allow(dead_code)]
 
+use crate::capture::window_capture::is_rect_completely_covered;
 use crate::gpu::GpuContext;
 use crate::render::text::TextRenderer;
 use crate::types::{
-    GlassPanelPose, GpuTexture, RectF, RenderScene, TextureProvider,
+    GlassPanelPose, GpuTexture, OverlayMode, RectF, RectPx, RenderScene, TextureProvider,
+    WindowCardPose,
 };
 use std::ffi::{c_void, CString};
 use std::mem::size_of;
-use windows::core::{Result, PCSTR};
+use windows::core::{Interface, Result, PCSTR};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState, ID3D11Device, ID3D11DeviceContext,
-    ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
-    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
-    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_ALWAYS, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ZERO,
+    ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_LESS, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
+    D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
     D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
     D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_SAMPLE_DESC,
+};
 
 const BLUR_KAWASE_HLSL: &str = include_str!("../../shaders/blur_kawase.hlsl");
 const CARD_SDF_HLSL: &str = include_str!("../../shaders/card_sdf.hlsl");
@@ -139,6 +144,58 @@ impl RenderTarget2D {
     }
 }
 
+struct DepthTarget2D {
+    _texture: ID3D11Texture2D,
+    dsv: ID3D11DepthStencilView,
+    width: u32,
+    height: u32,
+}
+
+impl DepthTarget2D {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_D16_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        unsafe {
+            let mut texture: Option<ID3D11Texture2D> = None;
+            device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture.unwrap();
+            let mut dsv: Option<ID3D11DepthStencilView> = None;
+            device.CreateDepthStencilView(&texture, None, Some(&mut dsv))?;
+            Ok(Self {
+                _texture: texture,
+                dsv: dsv.unwrap(),
+                width: w,
+                height: h,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BlurCacheKey {
+    source_ptr: usize,
+    source_gen: u64,
+    source_w: u32,
+    source_h: u32,
+    target_w: u32,
+    target_h: u32,
+}
+
 struct BlurTargets {
     base_width: u32,
     base_height: u32,
@@ -148,6 +205,11 @@ struct BlurTargets {
     quarter_b: RenderTarget2D,
     eighth: RenderTarget2D,
     eighth_b: RenderTarget2D,
+    cached_key: Option<BlurCacheKey>,
+    half_downsampled: bool,
+    half_blurred: bool,
+    quarter_blurred: bool,
+    eighth_blurred: bool,
 }
 
 impl BlurTargets {
@@ -163,8 +225,186 @@ impl BlurTargets {
             quarter_b: RenderTarget2D::new(device, (w / 4).max(1), (h / 4).max(1))?,
             eighth: RenderTarget2D::new(device, (w / 8).max(1), (h / 8).max(1))?,
             eighth_b: RenderTarget2D::new(device, (w / 8).max(1), (h / 8).max(1))?,
+            cached_key: None,
+            half_downsampled: false,
+            half_blurred: false,
+            quarter_blurred: false,
+            eighth_blurred: false,
         })
     }
+}
+
+/// Resolution scale (`num / den`) for Mission Control motion frames.
+/// `1 / 1` keeps every animation frame at razor-sharp native monitor resolution;
+/// `3 / 4` (0.75x) reduces pixel count to 56% with minimal visual softening.
+pub(crate) const MOTION_SCALE_NUM: u32 = 3;
+pub(crate) const MOTION_SCALE_DEN: u32 = 4;
+
+#[inline]
+pub(crate) fn motion_surface_size(native_w: u32, native_h: u32) -> (u32, u32) {
+    let w = ((native_w.max(1) as u64 * MOTION_SCALE_NUM as u64) / MOTION_SCALE_DEN as u64).max(1)
+        as u32;
+    let h = ((native_h.max(1) as u64 * MOTION_SCALE_NUM as u64) / MOTION_SCALE_DEN as u64).max(1)
+        as u32;
+    (w, h)
+}
+
+/// Returns `true` when Mission Control is actively animating past Frame 0's sharp handoff and
+/// scaled motion rendering (`MOTION_SCALE_NUM < MOTION_SCALE_DEN`) is enabled.
+#[inline]
+pub(crate) fn should_use_half_res_transient(
+    scene: &RenderScene,
+    target_w: u32,
+    target_h: u32,
+) -> bool {
+    should_use_half_res_transient_ex(scene, target_w, target_h, false)
+}
+
+#[inline]
+pub(crate) fn should_use_half_res_transient_ex(
+    scene: &RenderScene,
+    target_w: u32,
+    target_h: u32,
+    is_exiting: bool,
+) -> bool {
+    MOTION_SCALE_NUM < MOTION_SCALE_DEN
+        && scene.is_animating
+        && scene.allow_half_res_motion
+        && scene.mode == OverlayMode::MissionControl
+        && scene.overlay_opacity >= 0.999
+        && scene.backdrop_alpha >= 0.999
+        && (scene.blur_strength > 0.005 || is_exiting)
+        && target_w >= 1280
+        && target_h >= 720
+}
+
+#[inline]
+fn card_early_z_inset(corner_radius: f32) -> f32 {
+    if corner_radius <= 0.5 {
+        4.0
+    } else {
+        (corner_radius * 0.35 + 4.0).ceil()
+    }
+}
+
+/// Quantize dynamic card label max widths into 16px buckets so spring width animations do not
+/// trigger synchronous DirectWrite re-rasterization on every frame.
+#[inline]
+pub(crate) fn quantize_text_width(raw_px: f32) -> f32 {
+    ((raw_px / 16.0).floor() * 16.0).max(24.0)
+}
+
+#[inline]
+fn card_quad_margin(card: &WindowCardPose, dpi_scale: f32) -> f32 {
+    let elev = card.elevation.max(0.0);
+    let hl = card.highlight.max(0.0);
+    let sc = if card.shadow_scale > 0.01 {
+        card.shadow_scale.clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    let dpi = if dpi_scale > 0.25 { dpi_scale } else { 1.0 };
+    let px_scale = sc * dpi;
+    if card.shadow_strength <= 0.001 && hl <= 0.005 {
+        2.0
+    } else if card.shadow_strength <= 0.001 {
+        16.0 * dpi + hl * 14.0
+    } else {
+        ((64.0 + elev * 14.0) * px_scale).max(32.0) + hl * 14.0
+    }
+}
+
+#[inline]
+fn card_opaque_inner_rect(
+    card: &WindowCardPose,
+    has_alpha_mask: bool,
+    viewport_w: i32,
+    viewport_h: i32,
+) -> Option<RectPx> {
+    if card.alpha < 0.999 || has_alpha_mask || card.rect.w <= 2.0 || card.rect.h <= 2.0 {
+        return None;
+    }
+    let rect = if card.corner_radius <= 0.5 {
+        let left = if card.rect.x <= 0.0 {
+            0
+        } else {
+            (card.rect.x + 1.0).ceil() as i32
+        };
+        let top = if card.rect.y <= 0.0 {
+            0
+        } else {
+            (card.rect.y + 1.0).ceil() as i32
+        };
+        let right = if card.rect.right() >= viewport_w as f32 {
+            viewport_w
+        } else {
+            (card.rect.right() - 1.0).floor() as i32
+        };
+        let bottom = if card.rect.bottom() >= viewport_h as f32 {
+            viewport_h
+        } else {
+            (card.rect.bottom() - 1.0).floor() as i32
+        };
+        RectPx::new(left, top, right, bottom)
+    } else {
+        // Inscribed rectangle strictly inside rounded corners (1 - 1/sqrt(2) ~= 0.293; 0.35 + 1.5px
+        // guarantees card_mask == 1.0 everywhere inside).
+        let inset = (card.corner_radius * 0.35 + 1.5).ceil();
+        RectPx::new(
+            (card.rect.x + inset).ceil() as i32,
+            (card.rect.y + inset).ceil() as i32,
+            (card.rect.right() - inset).floor() as i32,
+            (card.rect.bottom() - inset).floor() as i32,
+        )
+    };
+    rect.clamp_to(RectPx::new(0, 0, viewport_w, viewport_h))
+}
+
+/// Filter `sorted_back_to_front` card indices by skipping any card whose entire viewport-clamped
+/// expanded bounds (including shadow and selection halo) are 100% covered by higher-Z opaque cards.
+pub(crate) fn cull_occluded_cards<F>(
+    cards: &[WindowCardPose],
+    sorted_back_to_front: &[usize],
+    dpi_scale: f32,
+    viewport_w: u32,
+    viewport_h: u32,
+    mut card_has_alpha_mask: F,
+    occluders: &mut Vec<RectPx>,
+    visible_out: &mut Vec<usize>,
+) where
+    F: FnMut(&WindowCardPose) -> bool,
+{
+    occluders.clear();
+    visible_out.clear();
+    let vp_w = viewport_w.max(1) as i32;
+    let vp_h = viewport_h.max(1) as i32;
+    let viewport = RectPx::new(0, 0, vp_w, vp_h);
+
+    for &idx in sorted_back_to_front.iter().rev() {
+        let card = &cards[idx];
+        if card.alpha <= 0.001 || card.rect.w <= 0.5 || card.rect.h <= 0.5 {
+            continue;
+        }
+        let margin = card_quad_margin(card, dpi_scale);
+        let expanded = RectPx::new(
+            (card.rect.x - margin).floor() as i32,
+            (card.rect.y - margin).floor() as i32,
+            (card.rect.right() + margin).ceil() as i32,
+            (card.rect.bottom() + margin).ceil() as i32,
+        );
+        let Some(clamped) = expanded.clamp_to(viewport) else {
+            continue;
+        };
+        if !occluders.is_empty() && is_rect_completely_covered(clamped, occluders) {
+            continue;
+        }
+        visible_out.push(idx);
+        if let Some(occ) = card_opaque_inner_rect(card, card_has_alpha_mask(card), vp_w, vp_h) {
+            occluders.push(occ);
+        }
+    }
+
+    visible_out.reverse();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,9 +564,12 @@ pub struct RenderPipeline {
     ps_gaussian_h: ID3D11PixelShader,
     ps_gaussian_v: ID3D11PixelShader,
     ps_backdrop: ID3D11PixelShader,
+    ps_blit: ID3D11PixelShader,
 
     vs_card: ID3D11VertexShader,
     ps_card: ID3D11PixelShader,
+    vs_card_interior: ID3D11VertexShader,
+    ps_card_interior: ID3D11PixelShader,
 
     vs_glass_panel: ID3D11VertexShader,
     ps_glass_panel: ID3D11PixelShader,
@@ -337,12 +580,19 @@ pub struct RenderPipeline {
     blend_opaque: ID3D11BlendState,
     rasterizer: ID3D11RasterizerState,
     depth_stencil: ID3D11DepthStencilState,
+    depth_write_less: ID3D11DepthStencilState,
+    depth_test_less: ID3D11DepthStencilState,
     sampler: ID3D11SamplerState,
     cbuffer: ID3D11Buffer,
 
     blur_targets: Option<BlurTargets>,
+    transient_rt: Option<RenderTarget2D>,
+    depth_target: Option<DepthTarget2D>,
     text: TextRenderer,
     card_order: Vec<usize>,
+    visible_card_order: Vec<usize>,
+    card_occluders: Vec<RectPx>,
+    backbuffer_rtvs: Vec<(usize, u32, u32, ID3D11RenderTargetView)>,
 }
 
 impl RenderPipeline {
@@ -367,9 +617,15 @@ impl RenderPipeline {
             compile_shader(BLUR_KAWASE_HLSL, "blur_kawase.hlsl", "PSGaussianV", "ps_5_0")?;
         let ps_backdrop_bc =
             compile_shader(BLUR_KAWASE_HLSL, "blur_kawase.hlsl", "PSBackdrop", "ps_5_0")?;
+        let ps_blit_bc =
+            compile_shader(BLUR_KAWASE_HLSL, "blur_kawase.hlsl", "PSBlit", "ps_5_0")?;
 
         let vs_card_bc = compile_shader(CARD_SDF_HLSL, "card_sdf.hlsl", "VSCard", "vs_5_0")?;
         let ps_card_bc = compile_shader(CARD_SDF_HLSL, "card_sdf.hlsl", "PSCard", "ps_5_0")?;
+        let vs_card_interior_bc =
+            compile_shader(CARD_SDF_HLSL, "card_sdf.hlsl", "VSCardInterior", "vs_5_0")?;
+        let ps_card_interior_bc =
+            compile_shader(CARD_SDF_HLSL, "card_sdf.hlsl", "PSCardInterior", "ps_5_0")?;
 
         let vs_glass_bc =
             compile_shader(HUD_GLASS_HLSL, "hud_glass.hlsl", "VSGlassPanel", "vs_5_0")?;
@@ -391,11 +647,17 @@ impl RenderPipeline {
             d.CreatePixelShader(&ps_gaussian_v_bc, None, Some(&mut ps_gaussian_v))?;
             let mut ps_backdrop = None;
             d.CreatePixelShader(&ps_backdrop_bc, None, Some(&mut ps_backdrop))?;
+            let mut ps_blit = None;
+            d.CreatePixelShader(&ps_blit_bc, None, Some(&mut ps_blit))?;
 
             let mut vs_card = None;
             d.CreateVertexShader(&vs_card_bc, None, Some(&mut vs_card))?;
             let mut ps_card = None;
             d.CreatePixelShader(&ps_card_bc, None, Some(&mut ps_card))?;
+            let mut vs_card_interior = None;
+            d.CreateVertexShader(&vs_card_interior_bc, None, Some(&mut vs_card_interior))?;
+            let mut ps_card_interior = None;
+            d.CreatePixelShader(&ps_card_interior_bc, None, Some(&mut ps_card_interior))?;
 
             let mut vs_glass_panel = None;
             d.CreateVertexShader(&vs_glass_bc, None, Some(&mut vs_glass_panel))?;
@@ -453,6 +715,28 @@ impl RenderPipeline {
             let mut depth_stencil = None;
             d.CreateDepthStencilState(&ds_desc, Some(&mut depth_stencil))?;
 
+            // Early-Z opaque interior write pass (front-to-back)
+            let ds_write_desc = D3D11_DEPTH_STENCIL_DESC {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D11_COMPARISON_LESS,
+                StencilEnable: false.into(),
+                ..Default::default()
+            };
+            let mut depth_write_less = None;
+            d.CreateDepthStencilState(&ds_write_desc, Some(&mut depth_write_less))?;
+
+            // Early-Z read-only test pass (backdrop + back-to-front card fringes/shadows)
+            let ds_test_desc = D3D11_DEPTH_STENCIL_DESC {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ZERO,
+                DepthFunc: D3D11_COMPARISON_LESS,
+                StencilEnable: false.into(),
+                ..Default::default()
+            };
+            let mut depth_test_less = None;
+            d.CreateDepthStencilState(&ds_test_desc, Some(&mut depth_test_less))?;
+
             // Linear clamp sampler
             let samp_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -487,8 +771,11 @@ impl RenderPipeline {
                 ps_gaussian_h: ps_gaussian_h.unwrap(),
                 ps_gaussian_v: ps_gaussian_v.unwrap(),
                 ps_backdrop: ps_backdrop.unwrap(),
+                ps_blit: ps_blit.unwrap(),
                 vs_card: vs_card.unwrap(),
                 ps_card: ps_card.unwrap(),
+                vs_card_interior: vs_card_interior.unwrap(),
+                ps_card_interior: ps_card_interior.unwrap(),
                 vs_glass_panel: vs_glass_panel.unwrap(),
                 ps_glass_panel: ps_glass_panel.unwrap(),
                 vs_textured_quad: vs_textured_quad.unwrap(),
@@ -497,19 +784,88 @@ impl RenderPipeline {
                 blend_opaque: blend_opaque.unwrap(),
                 rasterizer: rasterizer.unwrap(),
                 depth_stencil: depth_stencil.unwrap(),
+                depth_write_less: depth_write_less.unwrap(),
+                depth_test_less: depth_test_less.unwrap(),
                 sampler: sampler.unwrap(),
                 cbuffer: cbuffer.unwrap(),
                 blur_targets: None,
+                transient_rt: None,
+                depth_target: None,
                 text,
                 card_order: Vec::with_capacity(64),
+                visible_card_order: Vec::with_capacity(64),
+                card_occluders: Vec::with_capacity(64),
+                backbuffer_rtvs: Vec::with_capacity(4),
             })
         }
     }
 
-    /// Release intermediate blur render targets and cached text textures when idle.
+    /// Drop cached swapchain backbuffer RTVs (must happen before `IDXGISwapChain::ResizeBuffers`).
+    #[allow(dead_code)]
+    pub fn invalidate_backbuffer_rtvs(&mut self) {
+        self.backbuffer_rtvs.clear();
+    }
+
+    fn get_or_create_backbuffer_rtv(
+        &mut self,
+        device: &ID3D11Device,
+        target_tex: &ID3D11Texture2D,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<ID3D11RenderTargetView> {
+        let key = target_tex.as_raw() as usize;
+        if let Some((_, w, h, rtv)) = self.backbuffer_rtvs.iter().find(|(k, _, _, _)| *k == key) {
+            if *w == target_w && *h == target_h {
+                return Ok(rtv.clone());
+            }
+        }
+        self.backbuffer_rtvs.retain(|(k, _, _, _)| *k != key);
+        if self.backbuffer_rtvs.len() >= 8 {
+            self.backbuffer_rtvs.remove(0);
+        }
+        unsafe {
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            device.CreateRenderTargetView(target_tex, None, Some(&mut rtv))?;
+            let rtv = rtv.unwrap();
+            self.backbuffer_rtvs
+                .push((key, target_w, target_h, rtv.clone()));
+            Ok(rtv)
+        }
+    }
+
+    /// Pre-allocate `BlurTargets` and `DepthTarget2D` during cold Frame 0 so Frame 1 of a
+    /// 180Hz Mission Control burst never stalls on D3D11 resource creation & WDDM page-in.
+    pub fn prewarm_motion_targets(&mut self, gpu: &GpuContext, logical_w: u32, logical_h: u32) {
+        let lw = logical_w.max(1);
+        let lh = logical_h.max(1);
+        let recreate_blur = match &self.blur_targets {
+            Some(bt) => bt.base_width != lw || bt.base_height != lh,
+            None => true,
+        };
+        if recreate_blur {
+            if let Ok(bt) = BlurTargets::new(&gpu.device, lw, lh) {
+                self.blur_targets = Some(bt);
+            }
+        }
+        let (depth_w, depth_h) = motion_surface_size(lw, lh);
+        let recreate_depth = match &self.depth_target {
+            Some(dt) => dt.width != depth_w || dt.height != depth_h,
+            None => true,
+        };
+        if recreate_depth {
+            if let Ok(dt) = DepthTarget2D::new(&gpu.device, depth_w, depth_h) {
+                self.depth_target = Some(dt);
+            }
+        }
+    }
+
+    /// Release intermediate blur render targets, transient RT, depth target, and cached text textures when idle.
     #[allow(dead_code)]
     pub fn trim_idle_resources(&mut self) {
+        self.backbuffer_rtvs.clear();
         self.blur_targets = None;
+        self.transient_rt = None;
+        self.depth_target = None;
         self.text.clear_cache();
     }
 
@@ -520,22 +876,35 @@ impl RenderPipeline {
         scene: &RenderScene,
         textures: &dyn TextureProvider,
     ) -> Result<()> {
+        self.render_scene_with_logical_size(gpu, target_tex, None, scene, textures)
+    }
+
+    /// Render `scene` into `target_tex`. When `logical_size` is `Some((lw, lh))` (e.g. rendering
+    /// directly into the half-resolution DirectComposition motion swapchain scaled 2x by DWM),
+    /// shader screen coordinates and occlusion culling stay in logical native pixels while the
+    /// D3D11 viewport renders directly at `target_tex`'s physical resolution with zero full-res blit.
+    pub fn render_scene_with_logical_size(
+        &mut self,
+        gpu: &GpuContext,
+        target_tex: &ID3D11Texture2D,
+        logical_size: Option<(u32, u32)>,
+        scene: &RenderScene,
+        textures: &dyn TextureProvider,
+    ) -> Result<()> {
         unsafe {
             let mut tex_desc = Default::default();
             target_tex.GetDesc(&mut tex_desc);
             let target_w = tex_desc.Width.max(1);
             let target_h = tex_desc.Height.max(1);
-            let screen_size = [target_w as f32, target_h as f32];
+            let (logical_w, logical_h) = logical_size
+                .map(|(w, h)| (w.max(1), h.max(1)))
+                .unwrap_or((target_w, target_h));
+            let screen_size = [logical_w as f32, logical_h as f32];
 
-            let mut target_rtv: Option<ID3D11RenderTargetView> = None;
-            gpu.device
-                .CreateRenderTargetView(target_tex, None, Some(&mut target_rtv))?;
-            let target_rtv = target_rtv.unwrap();
+            let target_rtv =
+                self.get_or_create_backbuffer_rtv(&gpu.device, target_tex, target_w, target_h)?;
 
             let ctx = &gpu.context;
-
-            // 1. Clear target back buffer to transparent
-            ctx.ClearRenderTargetView(&target_rtv, &[0.0, 0.0, 0.0, 0.0]);
 
             // Set common IA/RS/DS/Sampler/CB state
             ctx.IASetInputLayout(None);
@@ -548,7 +917,9 @@ impl RenderPipeline {
             ctx.VSSetConstantBuffers(0, Some(&cbs));
             ctx.PSSetConstantBuffers(0, Some(&cbs));
 
-            // 2. Separable Gaussian frosted blur when backdrop or frosted glass panels are active
+            // 2. Separable Gaussian frosted blur when backdrop or frosted glass panels are active.
+            // Always size BlurTargets to `logical_w x logical_h` so switching between Native and
+            // half-res Motion swapchains shares one cached blur pyramid without reallocating.
             let has_glass_panel = scene.hud_panel.is_some() || scene.preview_panel.is_some();
             let need_blur = scene.backdrop_alpha > 0.001 || has_glass_panel;
             let force_deep = scene.backdrop_alpha <= 0.001 && has_glass_panel;
@@ -564,33 +935,165 @@ impl RenderPipeline {
                 if let Some(backdrop_tex) = source_tex {
                     backdrop_source_srv = Some(backdrop_tex.srv.clone());
                     let recreate = match &self.blur_targets {
-                        Some(bt) => bt.base_width != target_w || bt.base_height != target_h,
+                        Some(bt) => bt.base_width != logical_w || bt.base_height != logical_h,
                         None => true,
                     };
                     if recreate {
-                        self.blur_targets = Some(BlurTargets::new(&gpu.device, target_w, target_h)?);
+                        self.blur_targets =
+                            Some(BlurTargets::new(&gpu.device, logical_w, logical_h)?);
                     }
                     if self.blur_targets.is_some() {
+                        let backdrop_gen = textures.backdrop_generation();
                         let plan = self.run_gaussian_frosted_blur(
                             ctx,
                             backdrop_tex,
+                            backdrop_gen,
                             scene.blur_strength,
                             force_deep,
+                            has_glass_panel,
                         )?;
                         blur_plan = Some(plan);
                     }
                 }
             }
             let has_blurred = blur_plan.is_some();
+            let opaque_backdrop = scene.backdrop_alpha >= 0.999 && has_blurred;
 
-            // Bind main back buffer with premultiplied alpha blending
-            let rtvs = [Some(target_rtv.clone())];
-            ctx.OMSetRenderTargets(Some(&rtvs), None);
+            // Only use internal transient_rt when caller renders into a native-size offscreen
+            // texture directly (e.g. gpu_verify); when rendering into the dedicated half-res DComp
+            // motion swapchain (`target_w < logical_w`), skip the redundant blit completely.
+            let use_transient = target_w == logical_w
+                && target_h == logical_h
+                && should_use_half_res_transient(scene, target_w, target_h);
+            let (active_rtv, active_w, active_h) = if use_transient {
+                let (scaled_w, scaled_h) = motion_surface_size(target_w, target_h);
+                let recreate_transient = match &self.transient_rt {
+                    Some(tr) => tr.width != scaled_w || tr.height != scaled_h,
+                    None => true,
+                };
+                if recreate_transient {
+                    self.transient_rt = Some(RenderTarget2D::new(&gpu.device, scaled_w, scaled_h)?);
+                }
+                if let Some(tr) = &self.transient_rt {
+                    (tr.rtv.clone(), tr.width, tr.height)
+                } else {
+                    (target_rtv.clone(), target_w, target_h)
+                }
+            } else {
+                (target_rtv.clone(), target_w, target_h)
+            };
+
+            // Pre-sort & CPU-cull window cards before binding main RT so we know whether to
+            // engage Hardware Early-Z (>= 2 visible cards) to crush overlapping card overdraw.
+            self.card_order.clear();
+            self.card_order.extend(0..scene.window_cards.len());
+            self.card_order
+                .sort_by_key(|&idx| scene.window_cards[idx].z_index);
+
+            cull_occluded_cards(
+                &scene.window_cards,
+                &self.card_order,
+                gpu.monitor.scale_factor,
+                logical_w,
+                logical_h,
+                |card| {
+                    textures
+                        .window_texture(card.hwnd)
+                        .is_some_and(|t| t.has_alpha_mask)
+                },
+                &mut self.card_occluders,
+                &mut self.visible_card_order,
+            );
+
+            let use_early_z = self.visible_card_order.len() >= 2 && scene.backdrop_alpha >= 0.999;
+            let active_dsv: Option<ID3D11DepthStencilView> = if use_early_z {
+                let recreate_depth = match &self.depth_target {
+                    Some(dt) => dt.width != active_w || dt.height != active_h,
+                    None => true,
+                };
+                if recreate_depth {
+                    self.depth_target = Some(DepthTarget2D::new(&gpu.device, active_w, active_h)?);
+                }
+                self.depth_target.as_ref().map(|dt| dt.dsv.clone())
+            } else {
+                None
+            };
+
+            // Bind active render target (and depth target when Early-Z is enabled).
+            let rtvs = [Some(active_rtv.clone())];
+            ctx.OMSetRenderTargets(Some(&rtvs), active_dsv.as_ref());
+            if let Some(ref dsv) = active_dsv {
+                ctx.ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
+            }
+            if !opaque_backdrop {
+                ctx.ClearRenderTargetView(&active_rtv, &[0.0, 0.0, 0.0, 0.0]);
+            }
             ctx.OMSetBlendState(&self.blend_premul, None, 0xFFFFFFFF);
-            set_viewport(ctx, target_w, target_h);
+            set_viewport(ctx, active_w, active_h);
 
-            // 3. Mission Control blurred + dimmed backdrop
+            // 2b. Early-Z Pass A (Front-to-Back): draw strictly-opaque inscribed interiors of
+            // mipmapped/solid cards with `blend_opaque` + `DepthWriteMask = ALL`, so Intel UHD
+            // hardware Early-Z rejects all occluded lower-card pixels and covered backdrop pixels.
+            let vis_count = self.visible_card_order.len();
+            if active_dsv.is_some() && vis_count >= 2 {
+                ctx.OMSetBlendState(&self.blend_opaque, None, 0xFFFFFFFF);
+                ctx.OMSetDepthStencilState(&self.depth_write_less, 0);
+                ctx.VSSetShader(&self.vs_card_interior, None);
+                ctx.PSSetShader(&self.ps_card_interior, None);
+                let denom = (vis_count + 2) as f32;
+                for pos in (0..vis_count).rev() {
+                    let idx = self.visible_card_order[pos];
+                    let card = &scene.window_cards[idx];
+                    if card.alpha < 0.999 {
+                        continue;
+                    }
+                    let win_tex = textures.window_texture(card.hwnd);
+                    if win_tex.is_some_and(|t| {
+                        t.has_alpha_mask || GpuContext::mip_levels_for_size(t.width, t.height) <= 1
+                    }) {
+                        continue;
+                    }
+                    let inset = card_early_z_inset(card.corner_radius);
+                    if card.rect.w <= inset * 2.0 + 4.0 || card.rect.h <= inset * 2.0 + 4.0 {
+                        continue;
+                    }
+                    let z_depth = 1.0 - (pos as f32 + 1.0) / denom;
+                    set_viewport_min_depth(ctx, active_w, active_h, z_depth);
+                    let params = CardParams {
+                        rect_px: [card.rect.x, card.rect.y, card.rect.w, card.rect.h],
+                        screen_size,
+                        corner_radius: inset,
+                        alpha: 1.0,
+                        shadow_strength: 0.0,
+                        elevation: 0.0,
+                        highlight: 0.0,
+                        dim: card.dim,
+                        has_texture: if win_tex.is_some() { 1.0 } else { 0.0 },
+                        use_tex_alpha: 0.0,
+                        shadow_scale: 1.0,
+                        dpi_scale: gpu.monitor.scale_factor,
+                    };
+                    update_cbuffer(ctx, &self.cbuffer, &params)?;
+                    if let Some(wt) = win_tex {
+                        let srvs = [Some(wt.srv.clone())];
+                        ctx.PSSetShaderResources(0, Some(&srvs));
+                    } else {
+                        unbind_srv0(ctx);
+                    }
+                    ctx.Draw(6, 0);
+                    unbind_srv0(ctx);
+                }
+                ctx.OMSetBlendState(&self.blend_premul, None, 0xFFFFFFFF);
+                ctx.OMSetDepthStencilState(&self.depth_test_less, 0);
+            }
+
+            // 3. Mission Control blurred + dimmed backdrop (at depth 0.999 when Early-Z is active
+            // so pixels covered by opaque card interiors skip PSBackdrop completely up to ~998 cards).
             if scene.backdrop_alpha > 0.001 {
+                if active_dsv.is_some() {
+                    set_viewport_min_depth(ctx, active_w, active_h, 0.999);
+                    ctx.OMSetDepthStencilState(&self.depth_test_less, 0);
+                }
                 if let (Some(plan), Some(bt), Some(sharp_srv)) =
                     (blur_plan, &self.blur_targets, &backdrop_source_srv)
                 {
@@ -609,7 +1112,13 @@ impl RenderPipeline {
                     ctx.PSSetShader(&self.ps_backdrop, None);
                     let srvs = [Some(srv_a), Some(srv_b)];
                     ctx.PSSetShaderResources(0, Some(&srvs));
+                    if opaque_backdrop {
+                        ctx.OMSetBlendState(&self.blend_opaque, None, 0xFFFFFFFF);
+                    }
                     ctx.Draw(3, 0);
+                    if opaque_backdrop {
+                        ctx.OMSetBlendState(&self.blend_premul, None, 0xFFFFFFFF);
+                    }
                     let none_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
                     ctx.PSSetShaderResources(0, Some(&none_srvs));
                 } else {
@@ -624,6 +1133,10 @@ impl RenderPipeline {
                         None,
                     )?;
                 }
+                if active_dsv.is_some() {
+                    set_viewport(ctx, active_w, active_h);
+                    ctx.OMSetDepthStencilState(&self.depth_stencil, 0);
+                }
             }
 
             // 4. Frosted glass panels (HUD pill + hover preview tray)
@@ -634,17 +1147,20 @@ impl RenderPipeline {
                 self.draw_glass_panel(ctx, panel, screen_size, has_blurred)?;
             }
 
-            // 5. Window cards sorted by ascending z_index
-            self.card_order.clear();
-            self.card_order.extend(0..scene.window_cards.len());
-            self.card_order
-                .sort_by_key(|&idx| scene.window_cards[idx].z_index);
-
-            for i in 0..self.card_order.len() {
-                let idx = self.card_order[i];
+            // 5. Window cards sorted by ascending z_index (back-to-front fringes, shadows, and
+            // translucent cards; Early-Z rejects already-filled opaque interiors and occluded pixels).
+            let early_z_denom = (vis_count + 2) as f32;
+            for i in 0..vis_count {
+                let idx = self.visible_card_order[i];
                 let card = &scene.window_cards[idx];
                 if card.alpha <= 0.001 || card.rect.w <= 0.5 || card.rect.h <= 0.5 {
                     continue;
+                }
+
+                if active_dsv.is_some() {
+                    let z_depth = 1.0 - (i as f32 + 1.0) / early_z_denom;
+                    set_viewport_min_depth(ctx, active_w, active_h, z_depth);
+                    ctx.OMSetDepthStencilState(&self.depth_test_less, 0);
                 }
 
                 let win_tex = textures.window_texture(card.hwnd);
@@ -678,6 +1194,15 @@ impl RenderPipeline {
                 ctx.Draw(6, 0);
                 unbind_srv0(ctx);
 
+                // Keep Early-Z depth test enabled across placeholder icons & title pills using a
+                // midpoint depth strictly in front of card `i`'s own Pass A interior and strictly
+                // behind every higher-Z card `j > i` so lower-Z labels never overwrite upper cards.
+                if active_dsv.is_some() {
+                    let mid_depth = 1.0 - (i as f32 + 1.5) / early_z_denom;
+                    set_viewport_min_depth(ctx, active_w, active_h, mid_depth);
+                    ctx.OMSetDepthStencilState(&self.depth_test_less, 0);
+                }
+
                 // Placeholder centered app icon (~48dp) while async capture hasn't arrived
                 if win_tex.is_none() {
                     if let Some(icon_tex) = textures.app_icon(&card.app_id) {
@@ -705,7 +1230,8 @@ impl RenderPipeline {
                     if card.center_label {
                         if !card.app_name.is_empty() {
                             let font_px = gpu.monitor.dp(16.5);
-                            let max_text_w = (card.rect.w - gpu.monitor.dp(36.0)).max(24.0);
+                            let max_text_w =
+                                quantize_text_width(card.rect.w - gpu.monitor.dp(36.0));
                             if let Some(label_tex) = self.text.render_label(
                                 gpu,
                                 &card.app_name,
@@ -756,7 +1282,7 @@ impl RenderPipeline {
                         }
                     } else if !card.title.is_empty() {
                         let font_px = gpu.monitor.dp(12.5);
-                        let max_text_w = (card.rect.w - gpu.monitor.dp(28.0)).max(24.0);
+                        let max_text_w = quantize_text_width(card.rect.w - gpu.monitor.dp(28.0));
                         if let Some(label_tex) = self.text.render_label(
                             gpu,
                             &card.title,
@@ -804,6 +1330,11 @@ impl RenderPipeline {
                             )?;
                         }
                     }
+                }
+
+                if active_dsv.is_some() {
+                    set_viewport(ctx, active_w, active_h);
+                    ctx.OMSetDepthStencilState(&self.depth_stencil, 0);
                 }
             }
 
@@ -1086,6 +1617,22 @@ impl RenderPipeline {
                 }
             }
 
+            // 8. If rendered at half-res during Mission Control motion, blit onto the native backbuffer
+            if use_transient {
+                if let Some(tr) = &self.transient_rt {
+                    unbind_srv0(ctx);
+                    let final_rtvs = [Some(target_rtv.clone())];
+                    ctx.OMSetRenderTargets(Some(&final_rtvs), None);
+                    set_viewport(ctx, target_w, target_h);
+                    ctx.OMSetBlendState(&self.blend_opaque, None, 0xFFFFFFFF);
+                    ctx.VSSetShader(&self.vs_fullscreen, None);
+                    ctx.PSSetShader(&self.ps_blit, None);
+                    let srvs = [Some(tr.srv.clone())];
+                    ctx.PSSetShaderResources(0, Some(&srvs));
+                    ctx.Draw(3, 0);
+                }
+            }
+
             // Cleanly unbind RTV and SRV before Present
             unbind_srv0(ctx);
             ctx.OMSetRenderTargets(None, None);
@@ -1095,64 +1642,190 @@ impl RenderPipeline {
     }
 
     unsafe fn run_gaussian_frosted_blur(
-        &self,
+        &mut self,
         ctx: &ID3D11DeviceContext,
         backdrop: &GpuTexture,
+        backdrop_gen: u64,
         blur_strength: f32,
         force_deep: bool,
+        need_eighth_for_glass: bool,
     ) -> Result<ProgressiveBlurPlan> {
-        let plan = compute_progressive_blur_plan(blur_strength, force_deep);
-        let need_half_ds =
-            plan.run_half.is_some() || plan.run_quarter.is_some() || plan.run_eighth.is_some();
-        if !need_half_ds {
+        let effective_strength = if force_deep {
+            blur_strength.max(0.85).clamp(0.0, 1.0)
+        } else {
+            blur_strength.clamp(0.0, 1.0)
+        };
+        let sigma_full = 42.0 * effective_strength.powf(1.55);
+
+        if !force_deep && !need_eighth_for_glass && effective_strength <= 0.005 {
+            return Ok(ProgressiveBlurPlan {
+                sigma_full,
+                glass_t: effective_strength,
+                run_half: None,
+                run_quarter: None,
+                run_eighth: None,
+                level_a: BlurLevel::Sharp,
+                level_b: BlurLevel::Sharp,
+                blend: 0.0,
+            });
+        }
+
+        // Smoothly cross-fade through the fixed cached pyramid (Sharp -> Half -> Quarter -> Eighth)
+        // so animated Win+Tab entry/exit never re-runs costly Half-res Gaussian passes per frame.
+        let (level_a, level_b, blend) = if force_deep {
+            (BlurLevel::Eighth, BlurLevel::Eighth, 0.0)
+        } else if effective_strength <= 0.005 {
+            (BlurLevel::Sharp, BlurLevel::Sharp, 0.0)
+        } else if effective_strength <= 0.25 {
+            (
+                BlurLevel::Sharp,
+                BlurLevel::Half,
+                smoothstep01((effective_strength - 0.005) / 0.245),
+            )
+        } else if effective_strength <= 0.55 {
+            (
+                BlurLevel::Half,
+                BlurLevel::Quarter,
+                smoothstep01((effective_strength - 0.25) / 0.30),
+            )
+        } else if effective_strength <= 0.85 {
+            (
+                BlurLevel::Quarter,
+                BlurLevel::Eighth,
+                smoothstep01((effective_strength - 0.55) / 0.30),
+            )
+        } else {
+            (BlurLevel::Eighth, BlurLevel::Eighth, 0.0)
+        };
+        let plan = ProgressiveBlurPlan {
+            sigma_full,
+            glass_t: effective_strength,
+            run_half: None,
+            run_quarter: None,
+            run_eighth: None,
+            level_a,
+            level_b,
+            blend,
+        };
+
+        let need_half = matches!(level_a, BlurLevel::Half) || matches!(level_b, BlurLevel::Half);
+        let need_quarter =
+            matches!(level_a, BlurLevel::Quarter) || matches!(level_b, BlurLevel::Quarter);
+        let need_eighth = need_eighth_for_glass
+            || matches!(level_a, BlurLevel::Eighth)
+            || matches!(level_b, BlurLevel::Eighth);
+
+        let (
+            cache_key,
+            need_downsample,
+            mut half_downsampled,
+            mut half_blurred,
+            mut quarter_blurred,
+            mut eighth_blurred,
+        ) = {
+            let bt = self.blur_targets.as_ref().unwrap();
+            let key = BlurCacheKey {
+                source_ptr: backdrop.texture.as_raw() as usize,
+                source_gen: backdrop_gen,
+                source_w: backdrop.width,
+                source_h: backdrop.height,
+                target_w: bt.base_width,
+                target_h: bt.base_height,
+            };
+            if bt.cached_key == Some(key) {
+                (
+                    key,
+                    false,
+                    bt.half_downsampled,
+                    bt.half_blurred,
+                    bt.quarter_blurred,
+                    bt.eighth_blurred,
+                )
+            } else {
+                (key, true, false, false, false, false)
+            }
+        };
+
+        let need_half_downsample = need_half && !half_downsampled;
+        let run_half = need_half && !half_blurred;
+        let run_quarter = need_quarter && !quarter_blurred;
+        let run_eighth = need_eighth && !eighth_blurred;
+
+        if !need_downsample && !need_half_downsample && !run_half && !run_quarter && !run_eighth {
             return Ok(plan);
         }
 
         let bt = self.blur_targets.as_ref().unwrap();
-        let need_quarter_ds = plan.run_quarter.is_some() || plan.run_eighth.is_some();
-        let need_eighth_ds = plan.run_eighth.is_some();
-
         ctx.OMSetBlendState(&self.blend_opaque, None, 0xFFFFFFFF);
         ctx.VSSetShader(&self.vs_fullscreen, None);
 
-        // Downsample pyramid first so coarser levels always read unblurred parents,
-        // avoiding double-blurring during matched-sigma handoffs.
-        self.blur_pass(
-            ctx,
-            &self.ps_downsample,
-            &backdrop.srv,
-            backdrop.width,
-            backdrop.height,
-            &bt.half_a,
-            0.5,
-        )?;
-
-        if need_quarter_ds {
+        // Downsample the unblurred pyramid ONCE per backdrop generation so coarser tiers always
+        // read unblurred parents. For Alt+Tab (`force_deep`, Eighth-only), skip the 1280x764 Half
+        // downsample pass and downsample directly into Quarter -> Eighth.
+        if need_downsample {
+            if force_deep && !need_half {
+                self.blur_pass(
+                    ctx,
+                    &self.ps_downsample,
+                    &backdrop.srv,
+                    backdrop.width,
+                    backdrop.height,
+                    &bt.quarter,
+                    0.5,
+                )?;
+                self.blur_pass(
+                    ctx,
+                    &self.ps_downsample,
+                    &bt.quarter.srv,
+                    bt.quarter.width,
+                    bt.quarter.height,
+                    &bt.eighth,
+                    0.5,
+                )?;
+            } else {
+                self.blur_pass(
+                    ctx,
+                    &self.ps_downsample,
+                    &backdrop.srv,
+                    backdrop.width,
+                    backdrop.height,
+                    &bt.half_a,
+                    0.5,
+                )?;
+                half_downsampled = true;
+                self.blur_pass(
+                    ctx,
+                    &self.ps_downsample,
+                    &bt.half_a.srv,
+                    bt.half_a.width,
+                    bt.half_a.height,
+                    &bt.quarter,
+                    0.5,
+                )?;
+                self.blur_pass(
+                    ctx,
+                    &self.ps_downsample,
+                    &bt.quarter.srv,
+                    bt.quarter.width,
+                    bt.quarter.height,
+                    &bt.eighth,
+                    0.5,
+                )?;
+            }
+        } else if need_half_downsample {
             self.blur_pass(
                 ctx,
                 &self.ps_downsample,
-                &bt.half_a.srv,
-                bt.half_a.width,
-                bt.half_a.height,
-                &bt.quarter,
+                &backdrop.srv,
+                backdrop.width,
+                backdrop.height,
+                &bt.half_a,
                 0.5,
             )?;
+            half_downsampled = true;
         }
 
-        if need_eighth_ds {
-            self.blur_pass(
-                ctx,
-                &self.ps_downsample,
-                &bt.quarter.srv,
-                bt.quarter.width,
-                bt.quarter.height,
-                &bt.eighth,
-                0.5,
-            )?;
-        }
-
-        // Separable Gaussian passes on each active pyramid level
-        if let Some(sigma_h) = plan.run_half {
+        if run_half {
             self.blur_pass(
                 ctx,
                 &self.ps_gaussian_h,
@@ -1160,7 +1833,7 @@ impl RenderPipeline {
                 bt.half_a.width,
                 bt.half_a.height,
                 &bt.half_b,
-                sigma_h,
+                1.6,
             )?;
             self.blur_pass(
                 ctx,
@@ -1169,11 +1842,12 @@ impl RenderPipeline {
                 bt.half_b.width,
                 bt.half_b.height,
                 &bt.half_a,
-                sigma_h,
+                1.6,
             )?;
+            half_blurred = true;
         }
 
-        if let Some(sigma_q) = plan.run_quarter {
+        if run_quarter {
             self.blur_pass(
                 ctx,
                 &self.ps_gaussian_h,
@@ -1181,7 +1855,7 @@ impl RenderPipeline {
                 bt.quarter.width,
                 bt.quarter.height,
                 &bt.quarter_b,
-                sigma_q,
+                2.4,
             )?;
             self.blur_pass(
                 ctx,
@@ -1190,11 +1864,12 @@ impl RenderPipeline {
                 bt.quarter_b.width,
                 bt.quarter_b.height,
                 &bt.quarter,
-                sigma_q,
+                2.4,
             )?;
+            quarter_blurred = true;
         }
 
-        if let Some(sigma_e) = plan.run_eighth {
+        if run_eighth {
             self.blur_pass(
                 ctx,
                 &self.ps_gaussian_h,
@@ -1202,7 +1877,7 @@ impl RenderPipeline {
                 bt.eighth.width,
                 bt.eighth.height,
                 &bt.eighth_b,
-                sigma_e,
+                4.08,
             )?;
             self.blur_pass(
                 ctx,
@@ -1211,12 +1886,20 @@ impl RenderPipeline {
                 bt.eighth_b.width,
                 bt.eighth_b.height,
                 &bt.eighth,
-                sigma_e,
+                4.08,
             )?;
+            eighth_blurred = true;
         }
 
         unbind_srv0(ctx);
         ctx.OMSetRenderTargets(None, None);
+        if let Some(bt) = self.blur_targets.as_mut() {
+            bt.cached_key = Some(cache_key);
+            bt.half_downsampled = half_downsampled;
+            bt.half_blurred = half_blurred;
+            bt.quarter_blurred = quarter_blurred;
+            bt.eighth_blurred = eighth_blurred;
+        }
         Ok(plan)
     }
 
@@ -1372,12 +2055,21 @@ impl RenderPipeline {
 }
 
 unsafe fn set_viewport(ctx: &ID3D11DeviceContext, width: u32, height: u32) {
+    set_viewport_min_depth(ctx, width, height, 0.0);
+}
+
+unsafe fn set_viewport_min_depth(
+    ctx: &ID3D11DeviceContext,
+    width: u32,
+    height: u32,
+    min_depth: f32,
+) {
     let vp = D3D11_VIEWPORT {
         TopLeftX: 0.0,
         TopLeftY: 0.0,
         Width: width.max(1) as f32,
         Height: height.max(1) as f32,
-        MinDepth: 0.0,
+        MinDepth: min_depth.clamp(0.0, 0.9999),
         MaxDepth: 1.0,
     };
     ctx.RSSetViewports(Some(&[vp]));
@@ -1465,8 +2157,11 @@ mod tests {
             (BLUR_KAWASE_HLSL, "blur_kawase.hlsl", "PSGaussianH", "ps_5_0"),
             (BLUR_KAWASE_HLSL, "blur_kawase.hlsl", "PSGaussianV", "ps_5_0"),
             (BLUR_KAWASE_HLSL, "blur_kawase.hlsl", "PSBackdrop", "ps_5_0"),
+            (BLUR_KAWASE_HLSL, "blur_kawase.hlsl", "PSBlit", "ps_5_0"),
             (CARD_SDF_HLSL, "card_sdf.hlsl", "VSCard", "vs_5_0"),
             (CARD_SDF_HLSL, "card_sdf.hlsl", "PSCard", "ps_5_0"),
+            (CARD_SDF_HLSL, "card_sdf.hlsl", "VSCardInterior", "vs_5_0"),
+            (CARD_SDF_HLSL, "card_sdf.hlsl", "PSCardInterior", "ps_5_0"),
             (HUD_GLASS_HLSL, "hud_glass.hlsl", "VSGlassPanel", "vs_5_0"),
             (HUD_GLASS_HLSL, "hud_glass.hlsl", "PSGlassPanel", "ps_5_0"),
             (HUD_GLASS_HLSL, "hud_glass.hlsl", "VSTexturedQuad", "vs_5_0"),
@@ -1602,5 +2297,133 @@ mod tests {
         assert_eq!(high.level_b, BlurLevel::Eighth);
         assert!((high.glass_t - 1.0).abs() < 1e-5);
         assert!((high.run_eighth.unwrap() - 5.25).abs() < 1e-4);
+    }
+
+    fn make_test_card(
+        hwnd: isize,
+        rect: RectF,
+        z_index: i32,
+        alpha: f32,
+        corner_radius: f32,
+        shadow_strength: f32,
+    ) -> WindowCardPose {
+        WindowCardPose {
+            group_index: 0,
+            window_index: 0,
+            hwnd: crate::types::HwndKey(hwnd),
+            app_id: crate::types::AppId::new("exe:test.exe"),
+            app_name: "Test".to_string(),
+            title: "Test".to_string(),
+            rect,
+            alpha,
+            corner_radius,
+            shadow_strength,
+            shadow_scale: 1.0,
+            elevation: 0.0,
+            highlight: 0.0,
+            dim: 0.0,
+            z_index,
+            show_title_pill: false,
+            center_label: false,
+            title_alpha: 0.0,
+        }
+    }
+
+    #[test]
+    fn half_res_transient_only_activates_during_mission_control_motion() {
+        let mut scene = RenderScene {
+            mode: OverlayMode::MissionControl,
+            overlay_opacity: 1.0,
+            backdrop_alpha: 1.0,
+            blur_strength: 0.0,
+            is_animating: true,
+            allow_half_res_motion: true,
+            should_be_visible: true,
+            ..Default::default()
+        };
+        // Frame 0 (sharp desktop handoff) must stay native resolution.
+        assert!(!should_use_half_res_transient(&scene, 2560, 1528));
+
+        // Motion frame past Frame 0 enables half-res transient render target.
+        scene.blur_strength = 0.25;
+        assert!(should_use_half_res_transient(&scene, 2560, 1528));
+
+        // Hover highlights / title fades / dwell timers in settled Mission Control set
+        // is_animating=true with allow_half_res_motion=false -> MUST stay crisp native res!
+        scene.allow_half_res_motion = false;
+        assert!(!should_use_half_res_transient(&scene, 2560, 1528));
+        scene.allow_half_res_motion = true;
+
+        // Exit handoff dissolve (overlay_opacity < 1.0) must snap back to native resolution
+        // immediately even if blur_strength is still slightly above 0.005.
+        scene.blur_strength = 0.034;
+        scene.overlay_opacity = 0.85;
+        assert!(!should_use_half_res_transient(&scene, 2560, 1528));
+        scene.overlay_opacity = 1.0;
+
+        // Settled Mission Control must snap back to crisp native resolution.
+        scene.is_animating = false;
+        assert!(!should_use_half_res_transient(&scene, 2560, 1528));
+
+        // Alt+Tab always stays native resolution.
+        scene.is_animating = true;
+        scene.mode = OverlayMode::AltTab { locked: false };
+        assert!(!should_use_half_res_transient(&scene, 2560, 1528));
+    }
+
+    #[test]
+    fn quantize_text_width_buckets_to_16px_with_floor() {
+        assert_eq!(quantize_text_width(10.0), 24.0);
+        assert_eq!(quantize_text_width(31.9), 24.0);
+        assert_eq!(quantize_text_width(32.0), 32.0);
+        assert_eq!(quantize_text_width(399.5), 384.0);
+        assert_eq!(quantize_text_width(400.0), 400.0);
+    }
+
+    #[test]
+    fn occlusion_culling_skips_fully_covered_cards_and_keeps_peeking_or_alpha_cards() {
+        let cards = vec![
+            // Behind maximized top window -> should be culled
+            make_test_card(1, RectF::new(200.0, 200.0, 800.0, 600.0), 10, 1.0, 8.0, 0.0),
+            // Behind maximized top window with shadow -> still completely inside viewport -> culled
+            make_test_card(2, RectF::new(100.0, 100.0, 900.0, 700.0), 20, 1.0, 8.0, 0.8),
+            // Maximized sharp opaque foreground window covering full viewport
+            make_test_card(3, RectF::new(0.0, 0.0, 2560.0, 1528.0), 100, 1.0, 0.0, 0.0),
+        ];
+        let order = vec![0, 1, 2];
+        let mut occ = Vec::new();
+        let mut vis = Vec::new();
+        cull_occluded_cards(&cards, &order, 1.5, 2560, 1528, |_| false, &mut occ, &mut vis);
+        assert_eq!(vis, vec![2]);
+
+        // If top card has an alpha mask (custom silhouette), lower cards must NOT be culled.
+        cull_occluded_cards(
+            &cards,
+            &order,
+            1.5,
+            2560,
+            1528,
+            |c| c.hwnd.0 == 3,
+            &mut occ,
+            &mut vis,
+        );
+        assert_eq!(vis, vec![0, 1, 2]);
+
+        // If top card is smaller and rounded, a peeking lower card is preserved in back-to-front order.
+        let cards_partial = vec![
+            make_test_card(1, RectF::new(100.0, 100.0, 1200.0, 800.0), 10, 1.0, 8.0, 0.5),
+            make_test_card(2, RectF::new(300.0, 200.0, 600.0, 400.0), 50, 1.0, 12.0, 0.5),
+        ];
+        cull_occluded_cards(
+            &cards_partial,
+            &[0, 1],
+            1.5,
+            2560,
+            1528,
+            |_| false,
+            &mut occ,
+            &mut vis,
+        );
+        assert_eq!(vis, vec![0, 1]);
     }
 }

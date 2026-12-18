@@ -1,11 +1,12 @@
 //! [Hydrogen-1] Low-level keyboard and mouse hooks for Alt+Tab / Alt+` / Win+Tab and overlay click interception.
 
 use crate::config::HotkeysConfig;
+use crate::taskbar::{TaskbarHit, TaskbarHitMap};
 use crate::types::{InputEvent, MouseButton, RectPx};
 use crossbeam_channel::Sender;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use windows::core::Result;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -459,6 +460,11 @@ impl MouseClickState {
         }
     }
 
+    pub fn set_work_rect(&mut self, work_rect: RectPx) {
+        self.work_rect = work_rect;
+    }
+
+    #[allow(dead_code)]
     pub fn process_mouse(
         &mut self,
         msg: u32,
@@ -467,6 +473,28 @@ impl MouseClickState {
         is_injected: bool,
         overlay_active: bool,
         enabled: bool,
+    ) -> (bool, Option<InputEvent>) {
+        self.process_mouse_with_taskbar(
+            msg,
+            pt_x,
+            pt_y,
+            is_injected,
+            overlay_active,
+            enabled,
+            TaskbarHit::Outside,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_mouse_with_taskbar(
+        &mut self,
+        msg: u32,
+        pt_x: i32,
+        pt_y: i32,
+        is_injected: bool,
+        overlay_active: bool,
+        enabled: bool,
+        taskbar_hit: TaskbarHit,
     ) -> (bool, Option<InputEvent>) {
         if is_injected || !enabled {
             if !enabled {
@@ -493,7 +521,26 @@ impl MouseClickState {
                 && pt_y >= self.work_rect.top
                 && pt_y < self.work_rect.bottom;
             if !inside {
-                return (false, None);
+                return match taskbar_hit {
+                    TaskbarHit::App(target) => {
+                        // Swallow so Windows Taskbar does not prematurely restore/minimize
+                        // behind FlowStage's overlay; FlowStage orchestrates exit & handoff.
+                        self.swallow_next_left_up = true;
+                        (
+                            true,
+                            Some(InputEvent::TaskbarAppClick {
+                                hwnd: target.hwnd,
+                                is_minimized: target.is_minimized,
+                            }),
+                        )
+                    }
+                    TaskbarHit::OtherTaskbar => {
+                        // Pass Start/Search/Tray/pinned-launch clicks through to Windows while
+                        // automatically rolling FlowStage back out of the way.
+                        (false, Some(InputEvent::Cancel))
+                    }
+                    TaskbarHit::Outside => (false, None),
+                };
             }
             self.swallow_next_left_up = true;
             let x = (pt_x - self.work_rect.left) as f32;
@@ -519,6 +566,7 @@ struct HookRuntime {
     tx: Sender<InputEvent>,
     overlay_active: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
+    taskbar_hit_map: Arc<RwLock<TaskbarHitMap>>,
     machine: HotkeyStateMachine,
     mouse: MouseClickState,
 }
@@ -554,6 +602,17 @@ impl HookHandle {
             if let Some(active) = guard.active.as_mut() {
                 if active.generation == self.generation {
                     active.machine.set_hotkeys(hotkeys);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn update_work_rect(&self, work_rect: RectPx) {
+        if let Ok(mut guard) = hook_state().lock() {
+            if let Some(active) = guard.active.as_mut() {
+                if active.generation == self.generation {
+                    active.mouse.set_work_rect(work_rect);
                 }
             }
         }
@@ -620,6 +679,7 @@ pub fn install_hooks(
     overlay_active: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
     hotkeys: HotkeysConfig,
+    taskbar_hit_map: Arc<RwLock<TaskbarHitMap>>,
 ) -> Result<HookHandle> {
     let hmodule = unsafe { GetModuleHandleW(None)? };
     let hinstance: HINSTANCE = hmodule.into();
@@ -661,6 +721,7 @@ pub fn install_hooks(
             tx,
             overlay_active,
             enabled,
+            taskbar_hit_map,
             machine: HotkeyStateMachine::new(hotkeys),
             mouse: MouseClickState::new(work_rect),
         });
@@ -829,13 +890,23 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if let Some(runtime) = guard.active.as_mut() {
             let overlay_active = runtime.overlay_active.load(Ordering::Relaxed);
             let enabled = runtime.enabled.load(Ordering::Relaxed);
-            let (swallow, event_opt) = runtime.mouse.process_mouse(
+            let taskbar_hit = if overlay_active && enabled && msg == WM_LBUTTONDOWN {
+                runtime
+                    .taskbar_hit_map
+                    .try_read()
+                    .map(|map| map.hit_test(ms.pt.x, ms.pt.y))
+                    .unwrap_or(TaskbarHit::Outside)
+            } else {
+                TaskbarHit::Outside
+            };
+            let (swallow, event_opt) = runtime.mouse.process_mouse_with_taskbar(
                 msg,
                 ms.pt.x,
                 ms.pt.y,
                 is_injected,
                 overlay_active,
                 enabled,
+                taskbar_hit,
             );
             let hhook = HHOOK(runtime.mouse_hook_raw as *mut core::ffi::c_void);
             (hhook, Some(runtime.tx.clone()), swallow, event_opt)
@@ -1294,5 +1365,87 @@ mod tests {
         let d_tab3 = sm.process_key(key_event(VK_TAB, KeyTransition::Down), false, true);
         assert!(d_tab3.swallow);
         assert!(d_tab3.inject_alt_mask);
+    }
+
+    #[test]
+    fn mouse_work_rect_updates_dynamically_for_late_taskbar() {
+        // Simulates startup before taskbar AppBar registration: full monitor rect
+        let mut mouse = MouseClickState::new(RectPx::new(0, 0, 1920, 1080));
+        let (swallow_before, _) = mouse.process_mouse(WM_LBUTTONDOWN, 960, 1050, false, true, true);
+        assert!(swallow_before);
+        let _ = mouse.process_mouse(WM_LBUTTONUP, 960, 1050, false, true, true);
+
+        // Once taskbar registers its work area, clicks in taskbar band pass through
+        mouse.set_work_rect(RectPx::new(0, 0, 1920, 1032));
+        let (swallow_after, ev_after) =
+            mouse.process_mouse(WM_LBUTTONDOWN, 960, 1050, false, true, true);
+        assert!(!swallow_after);
+        assert_eq!(ev_after, None);
+    }
+
+    #[test]
+    fn mouse_taskbar_app_click_swallows_and_other_taskbar_cancels_without_swallow() {
+        use crate::taskbar::TaskbarAppTarget;
+        use crate::types::HwndKey;
+
+        let mut mouse = MouseClickState::new(RectPx::new(0, 0, 2560, 1528));
+        let target = TaskbarAppTarget {
+            rect: RectPx::new(1000, 1532, 1064, 1596),
+            hwnd: HwndKey(777),
+            is_minimized: true,
+        };
+
+        // Clicking a running app icon on taskbar swallows both Down and Up and emits TaskbarAppClick.
+        let (swallow_down, ev_down) = mouse.process_mouse_with_taskbar(
+            WM_LBUTTONDOWN,
+            1030,
+            1560,
+            false,
+            true,
+            true,
+            TaskbarHit::App(target),
+        );
+        assert!(swallow_down);
+        assert_eq!(
+            ev_down,
+            Some(InputEvent::TaskbarAppClick {
+                hwnd: HwndKey(777),
+                is_minimized: true,
+            })
+        );
+        let (swallow_up, ev_up) = mouse.process_mouse_with_taskbar(
+            WM_LBUTTONUP,
+            1030,
+            1560,
+            false,
+            true,
+            true,
+            TaskbarHit::Outside,
+        );
+        assert!(swallow_up);
+        assert_eq!(ev_up, None);
+
+        // Clicking Start / Tray / unlaunched pinned icon does NOT swallow, and emits Cancel.
+        let (swallow_other, ev_other) = mouse.process_mouse_with_taskbar(
+            WM_LBUTTONDOWN,
+            500,
+            1560,
+            false,
+            true,
+            true,
+            TaskbarHit::OtherTaskbar,
+        );
+        assert!(!swallow_other);
+        assert_eq!(ev_other, Some(InputEvent::Cancel));
+        let (swallow_other_up, _) = mouse.process_mouse_with_taskbar(
+            WM_LBUTTONUP,
+            500,
+            1560,
+            false,
+            true,
+            true,
+            TaskbarHit::Outside,
+        );
+        assert!(!swallow_other_up);
     }
 }
