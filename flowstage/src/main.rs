@@ -257,7 +257,12 @@ fn main() {
     let is_admin = autostart::is_running_as_admin();
     if config.general.run_as_admin && !cli.no_elevate && !is_admin {
         if let Ok(exe) = std::env::current_exe() {
-            if autostart::relaunch_as_admin(&exe, "") {
+            let mut relaunch_args = Vec::new();
+            if cli.allow_capture {
+                relaunch_args.push("--allow-capture");
+            }
+            let args_str = relaunch_args.join(" ");
+            if autostart::relaunch_as_admin(&exe, &args_str) {
                 return;
             }
         }
